@@ -1,5 +1,11 @@
 use super::{prepare::PathtracerAccumulationTexture, Pathtracer};
-use crate::scene::{AtmosphereBindings, RaytracingSceneBindings};
+use crate::{
+    guiding::{
+        guiding_sample_bind_group_layout, record_guiding_diagnostics, record_guiding_passes,
+        GuidingPipelines, GuidingResources,
+    },
+    scene::{AtmosphereBindings, RaytracingSceneBindings},
+};
 use bevy_asset::{load_embedded_asset, AssetServer};
 use bevy_ecs::{prelude::*, resource::Resource, system::Commands};
 use bevy_pbr::resources::{AtmosphereTextures, GpuAtmosphere};
@@ -23,6 +29,7 @@ use bevy_utils::default;
 pub struct PathtracerPipelines {
     bind_group_layout: BindGroupLayoutDescriptor,
     pipeline: CachedComputePipelineId,
+    guided_pipeline: CachedComputePipelineId,
 }
 
 /// Initializes the pathtracer pipelines at render startup.
@@ -56,19 +63,34 @@ pub fn init_pathtracer_pipelines(
         ),
     );
 
+    let shader = load_embedded_asset!(asset_server.as_ref(), "pathtracer.wesl");
+
     let pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("pathtracer_pipeline".into()),
         layout: vec![
             scene_bindings.bind_group_layout.clone(),
             bind_group_layout.clone(),
         ],
-        shader: load_embedded_asset!(asset_server.as_ref(), "pathtracer.wesl"),
+        shader: shader.clone(),
+        ..default()
+    });
+
+    let guided_pipeline = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        label: Some("pathtracer_guided_pipeline".into()),
+        layout: vec![
+            scene_bindings.bind_group_layout.clone(),
+            bind_group_layout.clone(),
+            guiding_sample_bind_group_layout(),
+        ],
+        shader,
+        shader_defs: vec!["RADIANCE_CASCADE_GUIDING".into()],
         ..default()
     });
 
     commands.insert_resource(PathtracerPipelines {
         bind_group_layout,
         pipeline,
+        guided_pipeline,
     });
 }
 
@@ -81,8 +103,10 @@ pub fn pathtracer(
         &ViewUniformOffset,
         Option<&AtmosphereTextures>,
         Option<&DynamicUniformIndex<GpuAtmosphere>>,
+        Option<&GuidingResources>,
     )>,
     pathtracer_pipelines: Option<Res<PathtracerPipelines>>,
+    guiding_pipelines: Option<Res<GuidingPipelines>>,
     pipeline_cache: Res<PipelineCache>,
     scene_bindings: Res<RaytracingSceneBindings>,
     view_uniforms: Res<ViewUniforms>,
@@ -98,14 +122,22 @@ pub fn pathtracer(
         view_uniform_offset,
         atmosphere_textures,
         atmosphere_uniform_index,
+        guiding_resources,
     ) = view.into_inner();
 
     let Some(pathtracer_pipelines) = pathtracer_pipelines else {
         return;
     };
 
+    let guiding = guiding_resources.zip(guiding_pipelines.as_deref());
+    let pipeline_id = if guiding.is_some() {
+        pathtracer_pipelines.guided_pipeline
+    } else {
+        pathtracer_pipelines.pipeline
+    };
+
     let (Some(pipeline), Some(scene_bind_group), Some(viewport), Some(view_uniforms_binding)) = (
-        pipeline_cache.get_compute_pipeline(pathtracer_pipelines.pipeline),
+        pipeline_cache.get_compute_pipeline(pipeline_id),
         &scene_bindings.bind_group,
         camera.physical_viewport_size,
         view_uniforms.uniforms.binding(),
@@ -128,6 +160,9 @@ pub fn pathtracer(
         )),
     );
 
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+
     let command_encoder = ctx.command_encoder();
 
     if pathtracer_settings.reset {
@@ -141,6 +176,18 @@ pub fn pathtracer(
         label: Some("pathtracer"),
         timestamp_writes: None,
     });
+
+    if let Some((guiding_resources, guiding_pipelines)) = guiding {
+        record_guiding_passes(
+            &mut pass,
+            &diagnostics,
+            guiding_pipelines,
+            &pipeline_cache,
+            scene_bind_group,
+            guiding_resources,
+        );
+    }
+
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, scene_bind_group, &[]);
     pass.set_bind_group(
@@ -148,5 +195,14 @@ pub fn pathtracer(
         &bind_group,
         &[view_uniform_offset.offset, atmosphere.offset],
     );
+    if let Some((guiding_resources, _)) = guiding {
+        pass.set_bind_group(2, &guiding_resources.sample_bind_group, &[]);
+    }
     pass.dispatch_workgroups(viewport.x.div_ceil(8), viewport.y.div_ceil(8), 1);
+
+    drop(pass);
+
+    if let Some((guiding_resources, _)) = guiding {
+        record_guiding_diagnostics(ctx.command_encoder(), &diagnostics, guiding_resources);
+    }
 }

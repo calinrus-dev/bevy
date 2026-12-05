@@ -5,7 +5,13 @@ use super::{
     },
     SolariLighting,
 };
-use crate::scene::{AtmosphereBindings, RaytracingSceneBindings};
+use crate::{
+    guiding::{
+        guiding_sample_bind_group_layout, record_guiding_diagnostics, record_guiding_passes,
+        GuidingPipelines, GuidingResources,
+    },
+    scene::{AtmosphereBindings, RaytracingSceneBindings},
+};
 #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
 use bevy_anti_alias::dlss::ViewDlssRayReconstructionTextures;
 use bevy_asset::{load_embedded_asset, AssetServer, Handle};
@@ -57,16 +63,22 @@ pub struct SolariLightingPipelines {
 
 struct RestirPipelines {
     initial: CachedComputePipelineId,
+    initial_guided: CachedComputePipelineId,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     initial_with_psr: CachedComputePipelineId,
+    #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+    initial_with_psr_guided: CachedComputePipelineId,
     temporal: CachedComputePipelineId,
     spatial_and_shade: CachedComputePipelineId,
 }
 
 struct NoRestirPipelines {
     initial_and_shade: CachedComputePipelineId,
+    initial_and_shade_guided: CachedComputePipelineId,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     initial_and_shade_with_psr: CachedComputePipelineId,
+    #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+    initial_and_shade_with_psr_guided: CachedComputePipelineId,
 }
 
 #[cfg(any(not(feature = "dlss"), feature = "force_disable_dlss"))]
@@ -79,6 +91,7 @@ type SolariLightingViewQuery = (
     &'static PreviousViewUniformOffset,
     Option<&'static AtmosphereTextures>,
     Option<&'static DynamicUniformIndex<GpuAtmosphere>>,
+    Option<&'static GuidingResources>,
 );
 
 #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
@@ -92,11 +105,13 @@ type SolariLightingViewQuery = (
     Option<&'static AtmosphereTextures>,
     Option<&'static DynamicUniformIndex<GpuAtmosphere>>,
     Option<&'static ViewDlssRayReconstructionTextures>,
+    Option<&'static GuidingResources>,
 );
 
 pub fn solari_lighting(
     view: ViewQuery<SolariLightingViewQuery>,
     solari_pipelines: Option<Res<SolariLightingPipelines>>,
+    guiding_pipelines: Option<Res<GuidingPipelines>>,
     pipeline_cache: Res<PipelineCache>,
     scene_bindings: Res<RaytracingSceneBindings>,
     view_uniforms: Res<ViewUniforms>,
@@ -115,6 +130,7 @@ pub fn solari_lighting(
         previous_view_uniform_offset,
         atmosphere_textures,
         atmosphere_uniform_index,
+        guiding_resources,
     ) = view.into_inner();
 
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
@@ -128,11 +144,15 @@ pub fn solari_lighting(
         atmosphere_textures,
         atmosphere_uniform_index,
         view_dlss_rr_textures,
+        guiding_resources,
     ) = view.into_inner();
 
     let Some(pipelines) = solari_pipelines else {
         return;
     };
+
+    let guiding = guiding_resources.zip(guiding_pipelines.as_deref());
+    let is_guided = guiding.is_some();
 
     let update_world_cache_pipeline_id = if solari_lighting.world_cache_force_opaque {
         pipelines.update_world_cache_force_opaque_pipeline
@@ -149,35 +169,62 @@ pub fn solari_lighting(
     #[cfg(any(not(feature = "dlss"), feature = "force_disable_dlss"))]
     let (initial_pipeline_id, reuse_pipeline_ids) = if restir.is_some() {
         (
-            pipelines.restir.initial,
+            if is_guided {
+                pipelines.restir.initial_guided
+            } else {
+                pipelines.restir.initial
+            },
             Some((
                 pipelines.restir.temporal,
                 pipelines.restir.spatial_and_shade,
             )),
         )
     } else {
-        (pipelines.no_restir.initial_and_shade, None)
+        (
+            if is_guided {
+                pipelines.no_restir.initial_and_shade_guided
+            } else {
+                pipelines.no_restir.initial_and_shade
+            },
+            None,
+        )
     };
 
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     let (initial_pipeline_id, reuse_pipeline_ids) =
-        match (restir.is_some(), view_dlss_rr_textures.is_some()) {
-            (true, true) => (
+        match (restir.is_some(), view_dlss_rr_textures.is_some(), is_guided) {
+            (true, true, true) => (
+                pipelines.restir.initial_with_psr_guided,
+                Some((
+                    pipelines.restir.temporal,
+                    pipelines.restir.spatial_and_shade,
+                )),
+            ),
+            (true, true, false) => (
                 pipelines.restir.initial_with_psr,
                 Some((
                     pipelines.restir.temporal,
                     pipelines.restir.spatial_and_shade,
                 )),
             ),
-            (true, false) => (
+            (true, false, true) => (
+                pipelines.restir.initial_guided,
+                Some((
+                    pipelines.restir.temporal,
+                    pipelines.restir.spatial_and_shade,
+                )),
+            ),
+            (true, false, false) => (
                 pipelines.restir.initial,
                 Some((
                     pipelines.restir.temporal,
                     pipelines.restir.spatial_and_shade,
                 )),
             ),
-            (false, true) => (pipelines.no_restir.initial_and_shade_with_psr, None),
-            (false, false) => (pipelines.no_restir.initial_and_shade, None),
+            (false, true, true) => (pipelines.no_restir.initial_and_shade_with_psr_guided, None),
+            (false, true, false) => (pipelines.no_restir.initial_and_shade_with_psr, None),
+            (false, false, true) => (pipelines.no_restir.initial_and_shade_guided, None),
+            (false, false, false) => (pipelines.no_restir.initial_and_shade, None),
         };
 
     let (
@@ -386,9 +433,31 @@ pub fn solari_lighting(
 
     d.end(&mut pass);
 
+    if let Some((guiding_resources, guiding_pipelines)) = guiding {
+        record_guiding_passes(
+            &mut pass,
+            &diagnostics,
+            guiding_pipelines,
+            &pipeline_cache,
+            scene_bind_group,
+            guiding_resources,
+        );
+    }
+
     let d = diagnostics.time_span(&mut pass, "solari_lighting/lighting");
 
-    if let Some(bind_group_restir) = &bind_group_restir {
+    if is_guided {
+        pass.set_bind_group(0, scene_bind_group, &[]);
+        pass.set_bind_group(
+            1,
+            bind_group_restir.as_ref().unwrap_or(&bind_group),
+            &[
+                view_uniform_offset.offset,
+                previous_view_uniform_offset.offset,
+                atmosphere.offset,
+            ],
+        );
+    } else if let Some(bind_group_restir) = &bind_group_restir {
         pass.set_bind_group(
             1,
             bind_group_restir,
@@ -404,10 +473,29 @@ pub fn solari_lighting(
     if let Some(bind_group_resolve_dlss_rr_textures) = &bind_group_resolve_dlss_rr_textures {
         pass.set_bind_group(2, bind_group_resolve_dlss_rr_textures, &[]);
     }
+
+    let guiding_bind_group_slot = if let Some((guiding_resources, _)) = guiding {
+        #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+        let slot = if bind_group_resolve_dlss_rr_textures.is_some() {
+            3
+        } else {
+            2
+        };
+        #[cfg(any(not(feature = "dlss"), feature = "force_disable_dlss"))]
+        let slot = 2;
+        pass.set_bind_group(slot, &guiding_resources.sample_bind_group, &[]);
+        Some(slot)
+    } else {
+        None
+    };
+
     pass.set_pipeline(initial_pipeline);
     pass.dispatch_workgroups(dx, dy, 1);
 
     if let Some((temporal_pipeline, spatial_and_shade_pipeline)) = reuse_pipelines {
+        if let Some(slot) = guiding_bind_group_slot {
+            pass.set_bind_group(slot, None, &[]);
+        }
         pass.set_pipeline(temporal_pipeline);
         pass.dispatch_workgroups(dx, dy, 1);
 
@@ -428,6 +516,10 @@ pub fn solari_lighting(
         ),
         "solari_lighting/world_cache_active_cells_count",
     );
+
+    if let Some((guiding_resources, _)) = guiding {
+        record_guiding_diagnostics(ctx.command_encoder(), &diagnostics, guiding_resources);
+    }
 }
 
 /// Initializes the Solari lighting pipelines at render startup.
@@ -516,6 +608,8 @@ pub fn init_solari_lighting_pipelines(
         ),
     );
 
+    let bind_group_layout_guiding_sample = guiding_sample_bind_group_layout();
+
     let create_pipeline = |label: &'static str,
                            entry_point: &'static str,
                            shader: Handle<Shader>,
@@ -533,9 +627,17 @@ pub fn init_solari_lighting_pipelines(
             ExtraBindGroup::WorldCacheDispatch => {
                 layout.push(bind_group_layout_world_cache_active_cells_dispatch.clone());
             }
+            ExtraBindGroup::Guiding => {
+                layout.push(bind_group_layout_guiding_sample.clone());
+            }
             #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
             ExtraBindGroup::DlssRrGuideBuffers => {
                 layout.push(bind_group_layout_resolve_dlss_rr_textures.clone());
+            }
+            #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+            ExtraBindGroup::DlssRrGuideBuffersAndGuiding => {
+                layout.push(bind_group_layout_resolve_dlss_rr_textures.clone());
+                layout.push(bind_group_layout_guiding_sample.clone());
             }
         }
 
@@ -554,9 +656,18 @@ pub fn init_solari_lighting_pipelines(
             ExtraBindGroup::WorldCacheDispatch => {
                 shader_defs.push("WORLD_CACHE_NON_ATOMIC_LIFE_BUFFER".into());
             }
+            ExtraBindGroup::Guiding => {
+                shader_defs.push("RADIANCE_CASCADE_GUIDING".into());
+            }
             #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
             ExtraBindGroup::DlssRrGuideBuffers => {
                 shader_defs.push("DLSS_RR_GUIDE_BUFFERS".into());
+            }
+            #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+            ExtraBindGroup::DlssRrGuideBuffersAndGuiding => {
+                shader_defs.push("DLSS_RR_GUIDE_BUFFERS".into());
+                shader_defs.push("RADIANCE_CASCADE_GUIDING".into());
+                shader_defs.push("GUIDING_GROUP_3".into());
             }
         }
         shader_defs.extend_from_slice(&extra_shader_defs);
@@ -647,6 +758,14 @@ pub fn init_solari_lighting_pipelines(
                 ExtraBindGroup::None,
                 vec![],
             ),
+            initial_guided: create_pipeline(
+                "solari_lighting_restir_initial_guided_pipeline",
+                "initial",
+                load_embedded_asset!(asset_server.as_ref(), "restir.wesl"),
+                true,
+                ExtraBindGroup::Guiding,
+                vec![],
+            ),
             #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
             initial_with_psr: create_pipeline(
                 "solari_lighting_restir_initial_with_psr_pipeline",
@@ -654,6 +773,15 @@ pub fn init_solari_lighting_pipelines(
                 load_embedded_asset!(asset_server.as_ref(), "restir.wesl"),
                 true,
                 ExtraBindGroup::DlssRrGuideBuffers,
+                vec![],
+            ),
+            #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+            initial_with_psr_guided: create_pipeline(
+                "solari_lighting_restir_initial_with_psr_guided_pipeline",
+                "initial",
+                load_embedded_asset!(asset_server.as_ref(), "restir.wesl"),
+                true,
+                ExtraBindGroup::DlssRrGuideBuffersAndGuiding,
                 vec![],
             ),
             temporal: create_pipeline(
@@ -682,6 +810,14 @@ pub fn init_solari_lighting_pipelines(
                 ExtraBindGroup::None,
                 vec![],
             ),
+            initial_and_shade_guided: create_pipeline(
+                "solari_lighting_initial_and_shade_guided_pipeline",
+                "initial_and_shade",
+                load_embedded_asset!(asset_server.as_ref(), "no_restir.wesl"),
+                false,
+                ExtraBindGroup::Guiding,
+                vec![],
+            ),
             #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
             initial_and_shade_with_psr: create_pipeline(
                 "solari_lighting_initial_and_shade_with_psr_pipeline",
@@ -689,6 +825,15 @@ pub fn init_solari_lighting_pipelines(
                 load_embedded_asset!(asset_server.as_ref(), "no_restir.wesl"),
                 false,
                 ExtraBindGroup::DlssRrGuideBuffers,
+                vec![],
+            ),
+            #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+            initial_and_shade_with_psr_guided: create_pipeline(
+                "solari_lighting_initial_and_shade_with_psr_guided_pipeline",
+                "initial_and_shade",
+                load_embedded_asset!(asset_server.as_ref(), "no_restir.wesl"),
+                false,
+                ExtraBindGroup::DlssRrGuideBuffersAndGuiding,
                 vec![],
             ),
         },
@@ -707,6 +852,9 @@ pub fn init_solari_lighting_pipelines(
 enum ExtraBindGroup {
     None,
     WorldCacheDispatch,
+    Guiding,
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     DlssRrGuideBuffers,
+    #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
+    DlssRrGuideBuffersAndGuiding,
 }

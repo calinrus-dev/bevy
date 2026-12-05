@@ -13,6 +13,9 @@ import package::scene::ray_cone::{RayCone, ray_cone_apply_curvature, ray_cone_ap
 @if(DLSS_RR_GUIDE_BUFFERS)
 import package::realtime::resolve_dlss_rr_textures::{is_delta_mirror, primary_surface_glossy, psr_bounce_reflectance, psr_chain_mirror, psr_environment_miss, psr_init, replace_primary_surface};
 
+@if(RADIANCE_CASCADE_GUIDING)
+import package::guiding::traverse::{rcpg_mark_active, rcpg_sample_bounce_product, rcpg_bounce_pdf_product};
+
 enable wgpu_ray_query;
 
 const RECONNECTION_FOOTPRINT_KAPPA = 0.02;
@@ -97,11 +100,17 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         let NdotV = max(dot(path.normal, path.wo), 0.0001);
         let F_ab = F_AB(path.material.perceptual_roughness, NdotV);
 
+        @if(RADIANCE_CASCADE_GUIDING)
+        rcpg_mark_active(path.ray_origin);
+
         // Sample lights via NEE
         let di_samples = select(constants.secondary_di_samples, constants.primary_di_samples, bounce == 0u);
         generate_nee_candidate(&path, F_ab, di_samples, workgroup_id, bounce, rng);
 
         // Sample the BRDF and trace the next ray
+        @if(RADIANCE_CASCADE_GUIDING)
+        let next_bounce = rcpg_sample_bounce_product(path.ray_origin, path.wo, path.normal, path.material, F_ab, rng);
+        @else
         let next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
         if next_bounce.pdf == 0.0 { break; }
         let ray_cone = ray_cone_apply_roughness(path.ray_cone, path.material.roughness, next_bounce.diffuse_selected, bounce == 0u);
@@ -251,6 +260,9 @@ fn generate_nee_candidate(
     var nee_mis_weight = 1.0;
     if di.brdf_rays_can_hit && di.inverse_solid_angle_pdf > 0.0 {
         let p_nee_strategy = f32(di_samples) * (1.0 / di.inverse_solid_angle_pdf) * p_nee;
+        @if(RADIANCE_CASCADE_GUIDING)
+        let p_brdf_at_nee = rcpg_bounce_pdf_product((*path).ray_origin, (*path).wo, (*path).normal, di.wi, (*path).material, F_ab, brdf_pdf((*path).wo, di.wi, (*path).normal, (*path).material, F_ab));
+        @else
         let p_brdf_at_nee = brdf_pdf((*path).wo, di.wi, (*path).normal, (*path).material, F_ab);
         nee_mis_weight = power_heuristic(p_nee_strategy, p_brdf_at_nee);
     }

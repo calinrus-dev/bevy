@@ -6,6 +6,9 @@ import package::scene::sampling::{sample_random_light, random_emissive_light_pdf
 import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN, RAY_T_MAX, MIRROR_ROUGHNESS_THRESHOLD};
 import package::scene::ray_cone::{ray_cone_from_camera, ray_cone_propagate, ray_cone_scatter};
 
+@if(RADIANCE_CASCADE_GUIDING)
+import package::guiding::traverse::{rcpg_sample_bounce_mis, rcpg_bounce_pdf_mis};
+
 enable wgpu_ray_query;
 
 @group(1) @binding(0) var accumulation_texture: texture_storage_2d<rgba32float, read_write>;
@@ -66,6 +69,9 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
                 mis_weight = 1.0;
                 if direct_lighting.brdf_rays_can_hit {
+                    @if(RADIANCE_CASCADE_GUIDING)
+                    let pdf_of_bounce = rcpg_bounce_pdf_mis(ray_hit.world_position, wo, ray_hit.world_normal, ray_hit.geometric_world_normal, direct_lighting.wi, ray_hit.material, F_ab, brdf_pdf(wo, direct_lighting.wi, ray_hit.world_normal, ray_hit.material, F_ab));
+                    @else
                     let pdf_of_bounce = brdf_pdf(wo, direct_lighting.wi, ray_hit.world_normal, ray_hit.material, F_ab);
                     mis_weight = power_heuristic(1.0 / direct_lighting.inverse_solid_angle_pdf, pdf_of_bounce);
                 }
@@ -75,6 +81,9 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             }
 
             // Sample new ray direction from the material BRDF for next bounce and apply BRDF
+            @if(RADIANCE_CASCADE_GUIDING)
+            let next_bounce = rcpg_sample_bounce_mis(ray_hit.world_position, wo, ray_hit.world_normal, ray_hit.geometric_world_normal, ray_hit.material, F_ab, &rng);
+            @else
             let next_bounce = evaluate_and_sample_brdf(wo, ray_hit.world_normal, ray_hit.material, F_ab, &rng);
             if next_bounce.pdf == 0.0 { break; }
             ray_cone = ray_cone_scatter(ray_cone, ray_direction, ray_hit.geometric_world_normal, ray_hit.curvature, ray_hit.material.roughness, next_bounce.diffuse_selected, p_bounce == 0.0);

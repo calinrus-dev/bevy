@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod guiding;
 pub mod pathtracer;
 pub mod realtime;
 pub mod scene;
@@ -17,10 +18,12 @@ pub mod scene;
 /// This includes the most common types in this crate, re-exported for your convenience.
 pub mod prelude {
     pub use super::SolariPlugins;
+    pub use crate::guiding::RadianceCascadeGuiding;
     pub use crate::realtime::SolariLighting;
     pub use crate::scene::{RaytracingMaterial3d, RaytracingMesh3d};
 }
 
+use crate::guiding::GuidingPlugin;
 use crate::realtime::SolariLightingPlugin;
 use crate::scene::RaytracingScenePlugin;
 use bevy_app::{PluginGroup, PluginGroupBuilder};
@@ -31,6 +34,7 @@ use bevy_render::settings::WgpuFeatures;
 /// This plugin group provides:
 /// * [`SolariLightingPlugin`] - Raytraced direct and indirect lighting.
 /// * [`RaytracingScenePlugin`] - BLAS building, resource and lighting binding.
+/// * [`GuidingPlugin`] - Radiance cascade path guiding.
 ///
 /// There's also:
 /// * [`pathtracer::PathtracingPlugin`] - A non-realtime pathtracer for validation purposes (not added by default).
@@ -42,6 +46,7 @@ impl PluginGroup for SolariPlugins {
     fn build(self) -> PluginGroupBuilder {
         PluginGroupBuilder::start::<Self>()
             .add(RaytracingScenePlugin)
+            .add(GuidingPlugin)
             .add(SolariLightingPlugin)
     }
 }

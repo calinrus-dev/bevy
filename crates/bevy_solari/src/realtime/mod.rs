@@ -3,6 +3,7 @@ mod node;
 mod prepare;
 
 use crate::{
+    guiding::GuidingPlugin,
     scene::{prepare_raytracing_scene_resources, RaytracingSceneBindings},
     SolariPlugins,
 };
@@ -48,6 +49,10 @@ pub struct SolariLightingPlugin;
 
 impl Plugin for SolariLightingPlugin {
     fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<GuidingPlugin>() {
+            app.add_plugins(GuidingPlugin);
+        }
+
         load_shader_library!(app, "gbuffer_utils.wesl");
         load_shader_library!(app, "bindings.wesl");
         load_shader_library!(app, "presample_light_tiles.wesl");

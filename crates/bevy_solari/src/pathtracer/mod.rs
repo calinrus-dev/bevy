@@ -2,7 +2,7 @@ mod extract;
 mod node;
 mod prepare;
 
-use crate::{scene::RaytracingSceneBindings, SolariPlugins};
+use crate::{guiding::GuidingPlugin, scene::RaytracingSceneBindings, SolariPlugins};
 use bevy_app::{App, Plugin, PostUpdate};
 use bevy_asset::embedded_asset;
 use bevy_camera::Hdr;
@@ -37,6 +37,9 @@ pub struct PathtracingPlugin;
 
 impl Plugin for PathtracingPlugin {
     fn build(&self, app: &mut App) {
+        if !app.is_plugin_added::<GuidingPlugin>() {
+            app.add_plugins(GuidingPlugin);
+        }
         embedded_asset!(app, "pathtracer.wesl");
     }
 
