@@ -112,8 +112,10 @@ pub struct RadianceCascadeGuiding {
     pub floor_gamma: f32,
     /// Max active probes updated per cascade per frame (default `32768`, `0` = all).
     pub max_probe_updates_per_frame: u32,
-    /// Guide selection probability for defensive MIS in `Pathtracer` (default `0.5`).
-    /// Ignored in realtime Solari (100% product sampling).
+    /// Guide selection probability for defensive MIS in `Pathtracer` (default `0.75`,
+    /// 25% defensive BRDF mixture + 75% RCPG product guiding).
+    /// Ignored in realtime Solari, which uses an 85% RCPG / 15% BRDF defensive mixture
+    /// to cap edge and moving-light fireflies while preserving product concentration.
     pub pathtracer_guide_fraction: f32,
     /// Whether to include direct emissive hits in cascade probes (default `false` when NEE handles emissives).
     pub include_emissives_in_probes: bool,
@@ -130,7 +132,7 @@ impl Default for RadianceCascadeGuiding {
             temporal_alpha: 1.0 / 30.0,
             floor_gamma: 0.05,
             max_probe_updates_per_frame: 32768,
-            pathtracer_guide_fraction: 0.5,
+            pathtracer_guide_fraction: 0.75,
             include_emissives_in_probes: false,
             recursive_multi_bounce: true,
         }

@@ -364,11 +364,12 @@ fn integrate_quad_diffuse(tbn: Mat3, inv_probe_res: f32, base_uv: Vec2) -> Vec4 
     )
 }
 
-fn integrate_quad_ltc(
+fn integrate_quad_ltc_opt(
     tbn: Mat3,
     ltc_transform: Vec3,
     inv_probe_res: f32,
     base_uv: Vec2,
+    use_specular: bool,
 ) -> QuadLtcIntegrals {
     let mut v00 = get_clamped_tangent_corner(tbn, base_uv, Vec2::new(0.0, 0.0), inv_probe_res);
     let mut v10 = get_clamped_tangent_corner(tbn, base_uv, Vec2::new(1.0, 0.0), inv_probe_res);
@@ -394,33 +395,45 @@ fn integrate_quad_ltc(
         v22.z(),
     ]);
     let diff_raw = integrate_quad_edges([v00, v10, v20, v01, v11, v21, v02, v12, v22]).as_array();
+    let diffuse = Vec4::new(
+        (diff_raw[0] * mask[0]).max(0.0),
+        (diff_raw[1] * mask[1]).max(0.0),
+        (diff_raw[2] * mask[2]).max(0.0),
+        (diff_raw[3] * mask[3]).max(0.0),
+    );
 
-    v00 = ltc_transform_dir3(ltc_transform, v00);
-    v10 = ltc_transform_dir3(ltc_transform, v10);
-    v20 = ltc_transform_dir3(ltc_transform, v20);
-    v01 = ltc_transform_dir3(ltc_transform, v01);
-    v11 = ltc_transform_dir3(ltc_transform, v11);
-    v21 = ltc_transform_dir3(ltc_transform, v21);
-    v02 = ltc_transform_dir3(ltc_transform, v02);
-    v12 = ltc_transform_dir3(ltc_transform, v12);
-    v22 = ltc_transform_dir3(ltc_transform, v22);
+    let mut specular = Vec4::new(0.0, 0.0, 0.0, 0.0);
+    if use_specular {
+        v00 = ltc_transform_dir3(ltc_transform, v00);
+        v10 = ltc_transform_dir3(ltc_transform, v10);
+        v20 = ltc_transform_dir3(ltc_transform, v20);
+        v01 = ltc_transform_dir3(ltc_transform, v01);
+        v11 = ltc_transform_dir3(ltc_transform, v11);
+        v21 = ltc_transform_dir3(ltc_transform, v21);
+        v02 = ltc_transform_dir3(ltc_transform, v02);
+        v12 = ltc_transform_dir3(ltc_transform, v12);
+        v22 = ltc_transform_dir3(ltc_transform, v22);
 
-    let spec_raw = integrate_quad_edges([v00, v10, v20, v01, v11, v21, v02, v12, v22]).as_array();
-
-    QuadLtcIntegrals {
-        diffuse: Vec4::new(
-            (diff_raw[0] * mask[0]).max(0.0),
-            (diff_raw[1] * mask[1]).max(0.0),
-            (diff_raw[2] * mask[2]).max(0.0),
-            (diff_raw[3] * mask[3]).max(0.0),
-        ),
-        specular: Vec4::new(
+        let spec_raw =
+            integrate_quad_edges([v00, v10, v20, v01, v11, v21, v02, v12, v22]).as_array();
+        specular = Vec4::new(
             (spec_raw[0] * mask[0]).max(0.0),
             (spec_raw[1] * mask[1]).max(0.0),
             (spec_raw[2] * mask[2]).max(0.0),
             (spec_raw[3] * mask[3]).max(0.0),
-        ),
+        );
     }
+
+    QuadLtcIntegrals { diffuse, specular }
+}
+
+fn integrate_quad_ltc(
+    tbn: Mat3,
+    ltc_transform: Vec3,
+    inv_probe_res: f32,
+    base_uv: Vec2,
+) -> QuadLtcIntegrals {
+    integrate_quad_ltc_opt(tbn, ltc_transform, inv_probe_res, base_uv, true)
 }
 
 // ============================================================================
@@ -776,10 +789,21 @@ fn eval_full_probe_ltc(probe_res: usize, tbn: Mat3, ltc_transform: Vec3) -> (Vec
             let base_uv = Vec2::new((bx as f32) * inv_res, (by as f32) * inv_res);
             let q = integrate_quad_ltc(tbn, ltc_transform, inv_res, base_uv);
             let diff_only = integrate_quad_diffuse(tbn, inv_res, base_uv);
+            let opt_no_spec = integrate_quad_ltc_opt(tbn, ltc_transform, inv_res, base_uv, false);
             assert_eq!(
                 diff_only.as_array(),
                 q.diffuse.as_array(),
                 "integrate_quad_diffuse must match integrate_quad_ltc.diffuse identically"
+            );
+            assert_eq!(
+                opt_no_spec.diffuse.as_array(),
+                q.diffuse.as_array(),
+                "integrate_quad_ltc_opt(..., false).diffuse must match identically"
+            );
+            assert_eq!(
+                opt_no_spec.specular.as_array(),
+                [0.0; 4],
+                "integrate_quad_ltc_opt(..., false).specular must be zero"
             );
             let d = q.diffuse.as_array();
             let s = q.specular.as_array();
@@ -1058,6 +1082,7 @@ fn wesl_sources_are_pure_f32_and_export_contract_symbols() {
         "fn angle_per_sin_angle_fast(",
         "fn edge_integral_f32(",
         "fn integrate_quad_diffuse(",
+        "fn integrate_quad_ltc_opt(",
         "fn integrate_quad_ltc(",
     ] {
         assert!(ltc_src.contains(sym), "ltc.wesl missing {sym}");

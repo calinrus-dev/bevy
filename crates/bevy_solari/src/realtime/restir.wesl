@@ -340,14 +340,21 @@ fn reservoir_contribution(reservoir: Reservoir, resolved: ResolvedLightSample, w
         // brdf and material rather than baked into the unbiased contribution weight at generation. Mirrors the bounce-0
         // nee_mis_weight in generate_nee_candidate and generate_emissive_candidate, which puts the same factor in the target.
         var nee_mis_weight = 1.0;
+        @if(RADIANCE_CASCADE_GUIDING)
+        if light_contribution.brdf_rays_can_hit && light_contribution.inverse_solid_angle_pdf > 0.0 && dot(world_normal, light_contribution.wi) > 0.0 && any(light_contribution.radiance > vec3(0.0)) {
+            let light_count = arrayLength(&light_sources);
+            let inverse_solid_angle_pdf = light_contribution.inverse_solid_angle_pdf * f32(light_count);
+            let p_nee = nee_probability(material);
+            let p_nee_strategy = f32(constants.primary_di_samples) * (1.0 / inverse_solid_angle_pdf) * p_nee;
+            let p_brdf_at_nee = rcpg_bounce_pdf_product(world_position + world_normal * RAY_T_MIN, wo, world_normal, world_normal, light_contribution.wi, material, F_ab, brdf_pdf(wo, light_contribution.wi, world_normal, material, F_ab));
+            nee_mis_weight = power_heuristic(p_nee_strategy, p_brdf_at_nee);
+        }
+        @else
         if light_contribution.brdf_rays_can_hit && light_contribution.inverse_solid_angle_pdf > 0.0 {
             let light_count = arrayLength(&light_sources);
             let inverse_solid_angle_pdf = light_contribution.inverse_solid_angle_pdf * f32(light_count);
             let p_nee = nee_probability(material);
             let p_nee_strategy = f32(constants.primary_di_samples) * (1.0 / inverse_solid_angle_pdf) * p_nee;
-            @if(RADIANCE_CASCADE_GUIDING)
-            let p_brdf_at_nee = rcpg_bounce_pdf_product(world_position + world_normal * RAY_T_MIN, wo, world_normal, world_normal, light_contribution.wi, material, F_ab, brdf_pdf(wo, light_contribution.wi, world_normal, material, F_ab));
-            @else
             let p_brdf_at_nee = brdf_pdf(wo, light_contribution.wi, world_normal, material, F_ab);
             nee_mis_weight = power_heuristic(p_nee_strategy, p_brdf_at_nee);
         }
@@ -368,14 +375,21 @@ fn reservoir_contribution(reservoir: Reservoir, resolved: ResolvedLightSample, w
             let area_pdf = bitcast<f32>(reservoir.light_sample.seed);
             let light_normal = octahedral_decode(reservoir.sample_point_world_normal);
             let cos_theta_light = dot(-wi, light_normal);
+            @if(RADIANCE_CASCADE_GUIDING)
+            if cos_theta_light <= 0.0 {
+                brdf_radiance = vec3(0.0);
+            } else if dot(world_normal, wi) > 0.0 {
+                let p_light = area_pdf * sample_distance * sample_distance / cos_theta_light;
+                let p_nee = nee_probability(material);
+                let p_brdf = rcpg_bounce_pdf_product(world_position + world_normal * RAY_T_MIN, wo, world_normal, world_normal, wi, material, F_ab, brdf_pdf(wo, wi, world_normal, material, F_ab));
+                brdf_radiance *= power_heuristic(p_brdf, p_light * p_nee * f32(constants.primary_di_samples));
+            }
+            @else
             if cos_theta_light <= 0.0 {
                 brdf_radiance = vec3(0.0);
             } else {
                 let p_light = area_pdf * sample_distance * sample_distance / cos_theta_light;
                 let p_nee = nee_probability(material);
-                @if(RADIANCE_CASCADE_GUIDING)
-                let p_brdf = rcpg_bounce_pdf_product(world_position + world_normal * RAY_T_MIN, wo, world_normal, world_normal, wi, material, F_ab, brdf_pdf(wo, wi, world_normal, material, F_ab));
-                @else
                 let p_brdf = brdf_pdf(wo, wi, world_normal, material, F_ab);
                 brdf_radiance *= power_heuristic(p_brdf, p_light * p_nee * f32(constants.primary_di_samples));
             }

@@ -31,8 +31,7 @@ import package::guiding::octahedral::{
     uv_to_direction_rcpg,
 };
 import package::guiding::ltc::{
-    integrate_quad_diffuse,
-    integrate_quad_ltc,
+    integrate_quad_ltc_opt,
     ltc_ggx_transform,
 };
 
@@ -58,6 +57,9 @@ const RCPG_MIN_GUIDING_ROUGHNESS: f32 = 0.07;
 /// Pathtracer guides bounces 0 and 1; bounces >= 2 fall back to stock BRDF identically
 /// in both `rcpg_bounce_pdf_mis_ctx` and `rcpg_sample_bounce_mis_ctx`.
 const RCPG_MAX_PATHTRACER_GUIDED_BOUNCES: u32 = 2u;
+
+/// Realtime Solari defensive MIS fraction (85% RCPG / 15% BRDF) capping worst-case firefly weight.
+const RCPG_REALTIME_GUIDE_FRACTION: f32 = 0.85;
 
 struct RcpgSample {
     wi: vec3<f32>,
@@ -148,7 +150,8 @@ fn rcpg_reconstruct_quad_values(
     return vec4<f32>(local_residual) + raw_values * total_transmittance;
 }
 
-/// Evaluates 2x2 quad product weights using either full diffuse+specular LTC or the diffuse-only fast path.
+/// Evaluates 2x2 quad product weights using a single `integrate_quad_ltc_opt` call
+/// (computing corners + horizon mask + diffuse once, and specular only when `use_specular`).
 fn rcpg_eval_quad(
     values: vec4<f32>,
     tbn: mat3x3<f32>,
@@ -158,22 +161,13 @@ fn rcpg_eval_quad(
     amps: RcpgLobeAmps,
     use_specular: bool,
 ) -> RcpgQuadEval {
-    if use_specular {
-        let q = integrate_quad_ltc(tbn, ltc_xform, inv_ang, base_uv);
-        let brdf_integrals = amps.diffuse * q.diffuse + amps.specular * q.specular;
-        return RcpgQuadEval(
-            max(values * brdf_integrals, vec4<f32>(0.0)),
-            q.diffuse,
-            q.specular,
-        );
-    } else {
-        let diff = integrate_quad_diffuse(tbn, inv_ang, base_uv);
-        return RcpgQuadEval(
-            max(values * (amps.diffuse * diff), vec4<f32>(0.0)),
-            diff,
-            vec4<f32>(0.0),
-        );
-    }
+    let q = integrate_quad_ltc_opt(tbn, ltc_xform, inv_ang, base_uv, use_specular);
+    let brdf_integrals = amps.diffuse * q.diffuse + amps.specular * q.specular;
+    return RcpgQuadEval(
+        max(values * brdf_integrals, vec4<f32>(0.0)),
+        q.diffuse,
+        q.specular,
+    );
 }
 
 fn rcpg_mark_probe_coord_active(c0_probe: vec3<u32>) {
@@ -555,6 +549,52 @@ fn rcpg_bounce_pdf_mis_ctx(
     return (1.0 - ctx.g) * material_pdf + ctx.g * p_rcpg;
 }
 
+/// Shared defensive one-sample MIS mixture between BRDF (`1 - g`) and RCPG (`g`),
+/// branching on a caller-supplied warp-coherent `use_guide_coin` in `[0, 1)`.
+fn rcpg_sample_defensive_mis(
+    c0_probe: vec3<u32>,
+    wo: vec3<f32>,
+    normal: vec3<f32>,
+    material: ResolvedMaterial,
+    F_ab: vec2<f32>,
+    amps: RcpgLobeAmps,
+    g: f32,
+    use_guide_coin: f32,
+    rng: ptr<function, u32>,
+) -> EvaluateAndSampleBrdfResult {
+    if use_guide_coin < g {
+        let s = sample_rcpg_at_probe(c0_probe, wo, normal, material, amps, rng);
+        if !s.valid || s.pdf <= 0.0 || dot(normal, s.wi) <= 0.0 {
+            return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
+        }
+        let p_brdf = max(brdf_pdf(wo, s.wi, normal, material, F_ab), 0.0);
+        let p_mix = (1.0 - g) * p_brdf + g * s.pdf;
+        if !rcpg_is_finite(p_mix) || p_mix <= 0.0 {
+            return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
+        }
+        let throughput = evaluate_brdf(wo, s.wi, normal, material, F_ab) / p_mix;
+        if !rcpg_is_finite(throughput.x + throughput.y + throughput.z) {
+            return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
+        }
+        return EvaluateAndSampleBrdfResult(s.wi, throughput, p_mix, s.diffuse_selected);
+    } else {
+        let brdf_res = evaluate_and_sample_brdf(wo, normal, material, F_ab, rng);
+        if brdf_res.pdf <= 0.0 || !rcpg_is_finite(brdf_res.pdf) {
+            return brdf_res;
+        }
+        let p_rcpg = rcpg_pdf_at_probe(c0_probe, wo, normal, brdf_res.wi, material, amps);
+        let p_mix = (1.0 - g) * brdf_res.pdf + g * p_rcpg;
+        if !rcpg_is_finite(p_mix) || p_mix <= 0.0 {
+            return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
+        }
+        let throughput = evaluate_brdf(wo, brdf_res.wi, normal, material, F_ab) / p_mix;
+        if !rcpg_is_finite(throughput.x + throughput.y + throughput.z) {
+            return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
+        }
+        return EvaluateAndSampleBrdfResult(brdf_res.wi, throughput, p_mix, brdf_res.diffuse_selected);
+    }
+}
+
 /// Pathtracer consumer: warp-coherent defensive one-sample MIS mixture between BRDF (`1 - g`)
 /// and RCPG (`g`), using a caller-supplied `use_guide_coin` in `[0, 1)`.
 fn rcpg_sample_bounce_mis_ctx(
@@ -570,41 +610,21 @@ fn rcpg_sample_bounce_mis_ctx(
         return evaluate_and_sample_brdf(wo, normal, material, F_ab, rng);
     }
 
-    if use_guide_coin < ctx.g {
-        let s = sample_rcpg_at_probe(ctx.c0_probe, wo, normal, material, ctx.amps, rng);
-        if !s.valid || s.pdf <= 0.0 || dot(normal, s.wi) <= 0.0 {
-            return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
-        }
-        let p_brdf = max(brdf_pdf(wo, s.wi, normal, material, F_ab), 0.0);
-        let p_mix = (1.0 - ctx.g) * p_brdf + ctx.g * s.pdf;
-        if !rcpg_is_finite(p_mix) || p_mix <= 0.0 {
-            return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
-        }
-        let throughput = evaluate_brdf(wo, s.wi, normal, material, F_ab) / p_mix;
-        if !rcpg_is_finite(throughput.x + throughput.y + throughput.z) {
-            return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
-        }
-        return EvaluateAndSampleBrdfResult(s.wi, throughput, p_mix, s.diffuse_selected);
-    } else {
-        let brdf_res = evaluate_and_sample_brdf(wo, normal, material, F_ab, rng);
-        if brdf_res.pdf <= 0.0 || !rcpg_is_finite(brdf_res.pdf) {
-            return brdf_res;
-        }
-        let p_rcpg = rcpg_pdf_at_probe(ctx.c0_probe, wo, normal, brdf_res.wi, material, ctx.amps);
-        let p_mix = (1.0 - ctx.g) * brdf_res.pdf + ctx.g * p_rcpg;
-        if !rcpg_is_finite(p_mix) || p_mix <= 0.0 {
-            return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
-        }
-        let throughput = evaluate_brdf(wo, brdf_res.wi, normal, material, F_ab) / p_mix;
-        if !rcpg_is_finite(throughput.x + throughput.y + throughput.z) {
-            return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
-        }
-        return EvaluateAndSampleBrdfResult(brdf_res.wi, throughput, p_mix, brdf_res.diffuse_selected);
-    }
+    return rcpg_sample_defensive_mis(
+        ctx.c0_probe,
+        wo,
+        normal,
+        material,
+        F_ab,
+        ctx.amps,
+        ctx.g,
+        use_guide_coin,
+        rng,
+    );
 }
 
-/// Realtime Solari consumer: 100% RCPG product sampling when `roughness > 0.07` and probe is ready,
-/// falling back to Solari's BRDF sampling otherwise.
+/// Realtime Solari consumer: 85% RCPG / 15% BRDF defensive MIS mixture when `roughness > 0.07`
+/// and probe is ready, falling back to Solari's BRDF sampling otherwise.
 fn rcpg_sample_bounce_product(
     position: vec3<f32>,
     wo: vec3<f32>,
@@ -612,6 +632,7 @@ fn rcpg_sample_bounce_product(
     geometric_normal: vec3<f32>,
     material: ResolvedMaterial,
     F_ab: vec2<f32>,
+    use_guide_coin: f32,
     rng: ptr<function, u32>,
 ) -> EvaluateAndSampleBrdfResult {
     let in_grid = guiding.control.x > 0u && grid_contains_rcpg(guiding.min_corner, guiding.extent, position);
@@ -642,19 +663,20 @@ fn rcpg_sample_bounce_product(
         return evaluate_and_sample_brdf(wo, normal, material, F_ab, rng);
     }
 
-    let s = sample_rcpg_at_probe(c0_probe, wo, normal, material, amps, rng);
-    if !s.valid || s.pdf <= 0.0 || dot(normal, s.wi) <= 0.0 {
-        return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
-    }
-
-    let throughput = evaluate_brdf(wo, s.wi, normal, material, F_ab) / s.pdf;
-    if !rcpg_is_finite(throughput.x + throughput.y + throughput.z) {
-        return EvaluateAndSampleBrdfResult(vec3<f32>(0.0), vec3<f32>(0.0), 0.0, false);
-    }
-    return EvaluateAndSampleBrdfResult(s.wi, throughput, s.pdf, s.diffuse_selected);
+    return rcpg_sample_defensive_mis(
+        c0_probe,
+        wo,
+        normal,
+        material,
+        F_ab,
+        amps,
+        RCPG_REALTIME_GUIDE_FRACTION,
+        use_guide_coin,
+        rng,
+    );
 }
 
-/// Exact matching PDF for `rcpg_sample_bounce_product` (for NEE MIS against emissives).
+/// Exact matching mixture PDF for `rcpg_sample_bounce_product` (for NEE MIS against emissives).
 fn rcpg_bounce_pdf_product(
     position: vec3<f32>,
     wo: vec3<f32>,
@@ -692,5 +714,6 @@ fn rcpg_bounce_pdf_product(
         return material_pdf;
     }
 
-    return rcpg_pdf_at_probe(c0_probe, wo, normal, wi, material, amps);
+    let p_rcpg = rcpg_pdf_at_probe(c0_probe, wo, normal, wi, material, amps);
+    return (1.0 - RCPG_REALTIME_GUIDE_FRACTION) * material_pdf + RCPG_REALTIME_GUIDE_FRACTION * p_rcpg;
 }

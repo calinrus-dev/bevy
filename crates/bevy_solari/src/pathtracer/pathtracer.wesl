@@ -45,6 +45,8 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var p_bounce = 0.0;
     @if(RADIANCE_CASCADE_GUIDING)
     var bounce = 0u;
+    @if(RADIANCE_CASCADE_GUIDING)
+    var rr_throughput = 1.0;
     loop {
         let ray = trace_ray(ray_origin, ray_direction, ray_t_min, RAY_T_MAX, RAY_FLAG_NONE);
         if ray.kind != RAY_QUERY_INTERSECTION_NONE {
@@ -125,9 +127,24 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             throughput *= next_bounce.throughput;
 
             // Russian roulette for early termination
+            @if(RADIANCE_CASCADE_GUIDING)
+            if guide_ctx.can_guide {
+                rr_throughput *= saturate(guide_ctx.amps.diffuse + guide_ctx.amps.specular);
+            } else {
+                rr_throughput *= saturate(luminance(next_bounce.throughput));
+            }
+            @if(RADIANCE_CASCADE_GUIDING)
+            let lum_t = luminance(throughput);
+            @if(RADIANCE_CASCADE_GUIDING)
+            if lum_t <= 0.0 { break; }
+            @if(RADIANCE_CASCADE_GUIDING)
+            let rr = saturate(max(lum_t, rr_throughput));
+            @else
             let rr = saturate(luminance(throughput));
             if rand_f(&rng) >= rr { break; }
             throughput /= rr;
+            @if(RADIANCE_CASCADE_GUIDING)
+            rr_throughput /= rr;
             @if(RADIANCE_CASCADE_GUIDING)
             bounce += 1u;
         } else {

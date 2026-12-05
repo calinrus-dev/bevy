@@ -212,17 +212,19 @@ fn integrate_quad_diffuse(
     );
 }
 
-/// Analytically integrates the clamped cosine (diffuse) and GGX LTC (specular) lobes over a 2x2
-/// block of octahedral probe texels starting at `base_uv`.
+/// Analytically integrates the clamped cosine (diffuse) lobe and optionally the GGX LTC
+/// (specular) lobe over a 2x2 block of octahedral probe texels starting at `base_uv`.
 ///
-/// Shares the 9 corner evaluations and 4 interior edges across all 4 texels, overwrites corners
-/// in-place with LTC-transformed directions to minimize peak live GPU registers, and zeroes any
-/// cell whose 4 corners all lie on or below the horizon (`z == 0`).
-fn integrate_quad_ltc(
+/// Computes the 9 clamped tangent corners, horizon mask, and diffuse edge integrals once, then
+/// conditionally overwrites corners in-place with LTC-transformed directions when `use_specular`
+/// is true. Calling this single entry point in `traverse.wesl` prevents Naga from duplicating the
+/// diffuse corner + edge body across separate diffuse-only and full-LTC branches.
+fn integrate_quad_ltc_opt(
     tbn: mat3x3<f32>,
     ltc_transform: vec3<f32>,
     inv_probe_res: f32,
     base_uv: vec2<f32>,
+    use_specular: bool,
 ) -> QuadLtcIntegrals {
     var v00 = get_clamped_tangent_corner(tbn, base_uv, vec2<f32>(0.0, 0.0), inv_probe_res);
     var v10 = get_clamped_tangent_corner(tbn, base_uv, vec2<f32>(1.0, 0.0), inv_probe_res);
@@ -242,21 +244,35 @@ fn integrate_quad_ltc(
         vec4<f32>(0.0),
     );
 
-    // Overwrite corners in-place to halve peak live corner register pressure.
-    v00 = ltc_transform_dir3(ltc_transform, v00);
-    v10 = ltc_transform_dir3(ltc_transform, v10);
-    v20 = ltc_transform_dir3(ltc_transform, v20);
-    v01 = ltc_transform_dir3(ltc_transform, v01);
-    v11 = ltc_transform_dir3(ltc_transform, v11);
-    v21 = ltc_transform_dir3(ltc_transform, v21);
-    v02 = ltc_transform_dir3(ltc_transform, v02);
-    v12 = ltc_transform_dir3(ltc_transform, v12);
-    v22 = ltc_transform_dir3(ltc_transform, v22);
+    var specular = vec4<f32>(0.0);
+    if use_specular {
+        // Overwrite corners in-place to halve peak live corner register pressure.
+        v00 = ltc_transform_dir3(ltc_transform, v00);
+        v10 = ltc_transform_dir3(ltc_transform, v10);
+        v20 = ltc_transform_dir3(ltc_transform, v20);
+        v01 = ltc_transform_dir3(ltc_transform, v01);
+        v11 = ltc_transform_dir3(ltc_transform, v11);
+        v21 = ltc_transform_dir3(ltc_transform, v21);
+        v02 = ltc_transform_dir3(ltc_transform, v02);
+        v12 = ltc_transform_dir3(ltc_transform, v12);
+        v22 = ltc_transform_dir3(ltc_transform, v22);
 
-    let specular = max(
-        integrate_quad_edges(v00, v10, v20, v01, v11, v21, v02, v12, v22) * mask,
-        vec4<f32>(0.0),
-    );
+        specular = max(
+            integrate_quad_edges(v00, v10, v20, v01, v11, v21, v02, v12, v22) * mask,
+            vec4<f32>(0.0),
+        );
+    }
 
     return QuadLtcIntegrals(diffuse, specular);
+}
+
+/// Analytically integrates both the clamped cosine (diffuse) and GGX LTC (specular) lobes over a
+/// 2x2 block of octahedral probe texels starting at `base_uv`.
+fn integrate_quad_ltc(
+    tbn: mat3x3<f32>,
+    ltc_transform: vec3<f32>,
+    inv_probe_res: f32,
+    base_uv: vec2<f32>,
+) -> QuadLtcIntegrals {
+    return integrate_quad_ltc_opt(tbn, ltc_transform, inv_probe_res, base_uv, true);
 }

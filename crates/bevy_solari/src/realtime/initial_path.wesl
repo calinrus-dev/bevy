@@ -109,7 +109,13 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
 
         // Sample the BRDF and trace the next ray
         @if(RADIANCE_CASCADE_GUIDING)
-        let next_bounce = rcpg_sample_bounce_product(path.ray_origin, path.wo, path.normal, path.geometric_normal, path.material, F_ab, rng);
+        var warp_rng = (workgroup_id.x * 747796405u) ^ (workgroup_id.y * 2891336453u) ^ (constants.frame_rng * 277803737u) ^ (bounce * 1597334677u) ^ 0x9E3779B9u;
+        @if(RADIANCE_CASCADE_GUIDING)
+        let _mix_warmup = rand_f(&warp_rng);
+        @if(RADIANCE_CASCADE_GUIDING)
+        let use_guide_coin = rand_f(&warp_rng);
+        @if(RADIANCE_CASCADE_GUIDING)
+        let next_bounce = rcpg_sample_bounce_product(path.ray_origin, path.wo, path.normal, path.geometric_normal, path.material, F_ab, use_guide_coin, rng);
         @else
         let next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
         if next_bounce.pdf == 0.0 { break; }
