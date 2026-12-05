@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{
     guiding::{
-        guiding_sample_bind_group_layout, record_guiding_diagnostics, record_guiding_passes,
-        GuidingPipelines, GuidingResources,
+        guiding_pipelines_ready, guiding_sample_bind_group_layout, record_guiding_diagnostics,
+        record_guiding_passes, GuidingPipelines, GuidingResources,
     },
     scene::{AtmosphereBindings, RaytracingSceneBindings},
 };
@@ -69,7 +69,9 @@ struct RestirPipelines {
     #[cfg(all(feature = "dlss", not(feature = "force_disable_dlss")))]
     initial_with_psr_guided: CachedComputePipelineId,
     temporal: CachedComputePipelineId,
+    temporal_guided: CachedComputePipelineId,
     spatial_and_shade: CachedComputePipelineId,
+    spatial_and_shade_guided: CachedComputePipelineId,
 }
 
 struct NoRestirPipelines {
@@ -151,7 +153,9 @@ pub fn solari_lighting(
         return;
     };
 
-    let guiding = guiding_resources.zip(guiding_pipelines.as_deref());
+    let guiding = guiding_resources
+        .zip(guiding_pipelines.as_deref())
+        .filter(|(r, p)| guiding_pipelines_ready(p, &pipeline_cache, r.cascade_count));
     let is_guided = guiding.is_some();
 
     let update_world_cache_pipeline_id = if solari_lighting.world_cache_force_opaque {
@@ -168,17 +172,23 @@ pub fn solari_lighting(
 
     #[cfg(any(not(feature = "dlss"), feature = "force_disable_dlss"))]
     let (initial_pipeline_id, reuse_pipeline_ids) = if restir.is_some() {
-        (
-            if is_guided {
-                pipelines.restir.initial_guided
-            } else {
-                pipelines.restir.initial
-            },
-            Some((
-                pipelines.restir.temporal,
-                pipelines.restir.spatial_and_shade,
-            )),
-        )
+        if is_guided {
+            (
+                pipelines.restir.initial_guided,
+                Some((
+                    pipelines.restir.temporal_guided,
+                    pipelines.restir.spatial_and_shade_guided,
+                )),
+            )
+        } else {
+            (
+                pipelines.restir.initial,
+                Some((
+                    pipelines.restir.temporal,
+                    pipelines.restir.spatial_and_shade,
+                )),
+            )
+        }
     } else {
         (
             if is_guided {
@@ -196,8 +206,8 @@ pub fn solari_lighting(
             (true, true, true) => (
                 pipelines.restir.initial_with_psr_guided,
                 Some((
-                    pipelines.restir.temporal,
-                    pipelines.restir.spatial_and_shade,
+                    pipelines.restir.temporal_guided,
+                    pipelines.restir.spatial_and_shade_guided,
                 )),
             ),
             (true, true, false) => (
@@ -210,8 +220,8 @@ pub fn solari_lighting(
             (true, false, true) => (
                 pipelines.restir.initial_guided,
                 Some((
-                    pipelines.restir.temporal,
-                    pipelines.restir.spatial_and_shade,
+                    pipelines.restir.temporal_guided,
+                    pipelines.restir.spatial_and_shade_guided,
                 )),
             ),
             (true, false, false) => (
@@ -433,7 +443,7 @@ pub fn solari_lighting(
 
     d.end(&mut pass);
 
-    if let Some((guiding_resources, guiding_pipelines)) = guiding {
+    let guiding_recorded = if let Some((guiding_resources, guiding_pipelines)) = guiding {
         record_guiding_passes(
             &mut pass,
             &diagnostics,
@@ -441,8 +451,10 @@ pub fn solari_lighting(
             &pipeline_cache,
             scene_bind_group,
             guiding_resources,
-        );
-    }
+        )
+    } else {
+        false
+    };
 
     let d = diagnostics.time_span(&mut pass, "solari_lighting/lighting");
 
@@ -493,8 +505,11 @@ pub fn solari_lighting(
     pass.dispatch_workgroups(dx, dy, 1);
 
     if let Some((temporal_pipeline, spatial_and_shade_pipeline)) = reuse_pipelines {
-        if let Some(slot) = guiding_bind_group_slot {
-            pass.set_bind_group(slot, None, &[]);
+        if let Some((guiding_resources, _)) = guiding
+            && guiding_bind_group_slot == Some(3)
+        {
+            pass.set_bind_group(3, None, &[]);
+            pass.set_bind_group(2, &guiding_resources.sample_bind_group, &[]);
         }
         pass.set_pipeline(temporal_pipeline);
         pass.dispatch_workgroups(dx, dy, 1);
@@ -517,7 +532,7 @@ pub fn solari_lighting(
         "solari_lighting/world_cache_active_cells_count",
     );
 
-    if let Some((guiding_resources, _)) = guiding {
+    if guiding_recorded && let Some((guiding_resources, _)) = guiding {
         record_guiding_diagnostics(ctx.command_encoder(), &diagnostics, guiding_resources);
     }
 }
@@ -792,12 +807,28 @@ pub fn init_solari_lighting_pipelines(
                 ExtraBindGroup::None,
                 vec![],
             ),
+            temporal_guided: create_pipeline(
+                "solari_lighting_restir_temporal_guided_pipeline",
+                "temporal",
+                load_embedded_asset!(asset_server.as_ref(), "restir.wesl"),
+                true,
+                ExtraBindGroup::Guiding,
+                vec![],
+            ),
             spatial_and_shade: create_pipeline(
                 "solari_lighting_restir_spatial_and_shade_pipeline",
                 "spatial_and_shade",
                 load_embedded_asset!(asset_server.as_ref(), "restir.wesl"),
                 true,
                 ExtraBindGroup::None,
+                vec!["SPATIAL_MERGE".into()],
+            ),
+            spatial_and_shade_guided: create_pipeline(
+                "solari_lighting_restir_spatial_and_shade_guided_pipeline",
+                "spatial_and_shade",
+                load_embedded_asset!(asset_server.as_ref(), "restir.wesl"),
+                true,
+                ExtraBindGroup::Guiding,
                 vec!["SPATIAL_MERGE".into()],
             ),
         },

@@ -14,7 +14,7 @@ import package::scene::ray_cone::{RayCone, ray_cone_apply_curvature, ray_cone_ap
 import package::realtime::resolve_dlss_rr_textures::{is_delta_mirror, primary_surface_glossy, psr_bounce_reflectance, psr_chain_mirror, psr_environment_miss, psr_init, replace_primary_surface};
 
 @if(RADIANCE_CASCADE_GUIDING)
-import package::guiding::traverse::{rcpg_mark_active, rcpg_sample_bounce_product, rcpg_bounce_pdf_product};
+import package::guiding::traverse::{rcpg_sample_bounce_product, rcpg_bounce_pdf_product};
 
 enable wgpu_ray_query;
 
@@ -39,6 +39,7 @@ struct InitialSamplingResult {
 struct PathState {
     ray_origin: vec3<f32>,
     normal: vec3<f32>,
+    @if(RADIANCE_CASCADE_GUIDING) geometric_normal: vec3<f32>,
     wo: vec3<f32>,
     material: ResolvedMaterial,
     /// Ray cone at the current vertex, used to filter textures.
@@ -64,6 +65,8 @@ fn new_path_state(world_position: vec3<f32>, world_normal: vec3<f32>, wo: vec3<f
     var path: PathState;
     path.ray_origin = world_position + (world_normal * RAY_T_MIN);
     path.normal = world_normal;
+    @if(RADIANCE_CASCADE_GUIDING)
+    path.geometric_normal = world_normal;
     path.wo = wo;
     path.material = material;
     path.ray_cone = ray_cone;
@@ -100,16 +103,13 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         let NdotV = max(dot(path.normal, path.wo), 0.0001);
         let F_ab = F_AB(path.material.perceptual_roughness, NdotV);
 
-        @if(RADIANCE_CASCADE_GUIDING)
-        rcpg_mark_active(path.ray_origin);
-
         // Sample lights via NEE
         let di_samples = select(constants.secondary_di_samples, constants.primary_di_samples, bounce == 0u);
         generate_nee_candidate(&path, F_ab, di_samples, workgroup_id, bounce, rng);
 
         // Sample the BRDF and trace the next ray
         @if(RADIANCE_CASCADE_GUIDING)
-        let next_bounce = rcpg_sample_bounce_product(path.ray_origin, path.wo, path.normal, path.material, F_ab, rng);
+        let next_bounce = rcpg_sample_bounce_product(path.ray_origin, path.wo, path.normal, path.geometric_normal, path.material, F_ab, rng);
         @else
         let next_bounce = evaluate_and_sample_brdf(path.wo, path.normal, path.material, F_ab, rng);
         if next_bounce.pdf == 0.0 { break; }
@@ -185,6 +185,11 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         }
 
         // Try terminating into the world cache
+        @if(RADIANCE_CASCADE_GUIDING)
+        if terminate_into_cache(&path, ray, ray_hit, brdf_pdf(path.wo, next_bounce.wi, path.normal, path.material, F_ab), bounce, rng) {
+            break;
+        }
+        @else
         if terminate_into_cache(&path, ray, ray_hit, p_brdf, bounce, rng) {
             break;
         }
@@ -192,6 +197,8 @@ fn generate_initial_path(world_position: vec3<f32>, world_normal: vec3<f32>, mat
         // Advance to the next vertex
         path.ray_origin = ray_hit.world_position + (ray_hit.geometric_world_normal * RAY_T_MIN);
         path.normal = ray_hit.world_normal;
+        @if(RADIANCE_CASCADE_GUIDING)
+        path.geometric_normal = ray_hit.geometric_world_normal;
         path.wo = -next_bounce.wi;
         path.material = ray_hit.material;
         path.ray_cone = ray_cone_apply_curvature(ray_cone_at_hit, next_bounce.wi, ray_hit.geometric_world_normal, ray_hit.curvature);
@@ -261,7 +268,7 @@ fn generate_nee_candidate(
     if di.brdf_rays_can_hit && di.inverse_solid_angle_pdf > 0.0 {
         let p_nee_strategy = f32(di_samples) * (1.0 / di.inverse_solid_angle_pdf) * p_nee;
         @if(RADIANCE_CASCADE_GUIDING)
-        let p_brdf_at_nee = rcpg_bounce_pdf_product((*path).ray_origin, (*path).wo, (*path).normal, di.wi, (*path).material, F_ab, brdf_pdf((*path).wo, di.wi, (*path).normal, (*path).material, F_ab));
+        let p_brdf_at_nee = rcpg_bounce_pdf_product((*path).ray_origin, (*path).wo, (*path).normal, (*path).geometric_normal, di.wi, (*path).material, F_ab, brdf_pdf((*path).wo, di.wi, (*path).normal, (*path).material, F_ab));
         @else
         let p_brdf_at_nee = brdf_pdf((*path).wo, di.wi, (*path).normal, (*path).material, F_ab);
         nee_mis_weight = power_heuristic(p_nee_strategy, p_brdf_at_nee);

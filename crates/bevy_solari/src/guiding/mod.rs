@@ -10,8 +10,8 @@ pub use prepare::{
     total_texels, GuidingResources, GuidingUniforms, ACTIVE_COUNTS_BUFFER_SIZE, C0_ANGULAR_RES,
     DISPATCH_INDIRECT_BUFFER_SIZE, DISPATCH_INDIRECT_STRIDE, FLAG_HAS_PREV_FRAME,
     FLAG_INCLUDE_EMISSIVES, FLAG_RECURSIVE_MULTI_BOUNCE, FLAG_RESET, MAX_CASCADES, MAX_GRID_LOG2,
-    MAX_STORAGE_BUFFER_BINDING_SIZE, MIN_GRID_LOG2, OCTAHEDRAL_THETA_MIN, PROBE_LIFETIME,
-    RAY_T_MAX,
+    MAX_GUIDING_EXTENT, MAX_STORAGE_BUFFER_BINDING_SIZE, MIN_GRID_LOG2, OCTAHEDRAL_THETA_MIN,
+    PROBE_LIFETIME, RAY_T_MAX,
 };
 
 use crate::{scene::RaytracingSceneBindings, SolariPlugins};
@@ -42,9 +42,9 @@ use bevy_render::{
 };
 use bevy_shader::load_shader_library;
 use bevy_utils::default;
-use core::num::NonZeroU64;
+use core::{num::NonZeroU64, sync::atomic::Ordering};
 use extract::extract_guiding;
-use prepare::prepare_guiding_resources;
+use prepare::{mark_frame_dispatched, prepare_guiding_resources};
 use tracing::warn;
 use wgpu::CommandEncoder;
 
@@ -101,7 +101,7 @@ impl Plugin for GuidingPlugin {
 pub struct RadianceCascadeGuiding {
     /// Minimum world-space corner of the bounding cube.
     pub min_corner: Vec3,
-    /// Side length of the bounding cube in world units (`> 0`, finite).
+    /// Side length of the bounding cube in world units (`0 < extent <= 1e12`, finite).
     pub extent: f32,
     /// Log2 of cascade-0 spatial resolution: `5` => `32^3` (4 cascades, ~15.5 MiB),
     /// `6` => `64^3` (5 cascades, ~127.5 MiB). Clamped to `4..=6`.
@@ -138,9 +138,13 @@ impl Default for RadianceCascadeGuiding {
 }
 
 impl RadianceCascadeGuiding {
-    /// Returns `true` if the bounding volume is finite and has positive side length.
+    /// Returns `true` if the bounding volume is finite, positive, and within [`MAX_GUIDING_EXTENT`].
     pub fn is_valid(&self) -> bool {
-        if !self.min_corner.is_finite() || !self.extent.is_finite() || self.extent <= 0.0 {
+        if !self.min_corner.is_finite()
+            || !self.extent.is_finite()
+            || self.extent <= 0.0
+            || self.extent > MAX_GUIDING_EXTENT
+        {
             return false;
         }
         let max_corner = self.min_corner + Vec3::splat(self.extent);
@@ -187,6 +191,7 @@ pub struct GuidingPipelines {
     write_dispatch_indirect_pipeline: CachedComputePipelineId,
 
     trace_pipelines: [CachedComputePipelineId; MAX_CASCADES],
+    bootstrap_pipelines: [CachedComputePipelineId; MAX_CASCADES],
     gather_pipelines: [CachedComputePipelineId; MAX_CASCADES],
 }
 
@@ -331,6 +336,13 @@ pub fn init_guiding_pipelines(
             queue_trace("solari_guiding_trace_c3", "trace_c3"),
             queue_trace("solari_guiding_trace_c4", "trace_c4"),
         ],
+        bootstrap_pipelines: [
+            queue_gather("solari_guiding_bootstrap_c0", "bootstrap_c0"),
+            queue_gather("solari_guiding_bootstrap_c1", "bootstrap_c1"),
+            queue_gather("solari_guiding_bootstrap_c2", "bootstrap_c2"),
+            queue_gather("solari_guiding_bootstrap_c3", "bootstrap_c3"),
+            queue_gather("solari_guiding_bootstrap_c4", "bootstrap_c4"),
+        ],
         gather_pipelines: [
             queue_gather("solari_guiding_gather_c0", "gather_c0"),
             queue_gather("solari_guiding_gather_c1", "gather_c1"),
@@ -341,11 +353,68 @@ pub fn init_guiding_pipelines(
     });
 }
 
-/// Records the full RCPG per-frame update sequence (`compact -> trace c=0..N-1 -> gather c=N-1..0`)
+/// Returns `true` if all RCPG compute pipelines (`compact`, `trace`, `bootstrap`, `gather`)
+/// required for `0..cascade_count` have finished compiling in `pipeline_cache`.
+pub fn guiding_pipelines_ready(
+    pipelines: &GuidingPipelines,
+    pipeline_cache: &PipelineCache,
+    cascade_count: u32,
+) -> bool {
+    let cascade_count = (cascade_count as usize).min(MAX_CASCADES);
+    if cascade_count == 0 {
+        return false;
+    }
+
+    if pipeline_cache
+        .get_compute_pipeline(pipelines.reset_active_counts_pipeline)
+        .is_none()
+        || pipeline_cache
+            .get_compute_pipeline(pipelines.reset_upper_life_pipeline)
+            .is_none()
+        || pipeline_cache
+            .get_compute_pipeline(pipelines.decay_c0_pipeline)
+            .is_none()
+        || pipeline_cache
+            .get_compute_pipeline(pipelines.write_dispatch_indirect_pipeline)
+            .is_none()
+    {
+        return false;
+    }
+
+    for c in 1..cascade_count {
+        if pipeline_cache
+            .get_compute_pipeline(pipelines.propagate_compact_pipelines[c - 1])
+            .is_none()
+        {
+            return false;
+        }
+    }
+
+    for c in 0..cascade_count {
+        if pipeline_cache
+            .get_compute_pipeline(pipelines.trace_pipelines[c])
+            .is_none()
+            || pipeline_cache
+                .get_compute_pipeline(pipelines.bootstrap_pipelines[c])
+                .is_none()
+            || pipeline_cache
+                .get_compute_pipeline(pipelines.gather_pipelines[c])
+                .is_none()
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Records the full RCPG per-frame update sequence
+/// (`compact -> trace c=0..N-1 -> bootstrap+gather c=N-1..0`)
 /// inside an active compute pass, wrapped in GPU diagnostic time spans.
 ///
-/// Returns `true` if all pipelines for `resources.cascade_count` were ready and recorded,
-/// or `false` (recording nothing) if any pipeline is still compiling.
+/// Returns `true` if all pipelines for `resources.cascade_count` were ready and recorded
+/// (or were already dispatched earlier this frame for the same camera), or `false`
+/// (recording nothing and leaving reset/dispatch state untouched) if any pipeline is still compiling.
 ///
 /// Note: This modifies bind groups `0` and `1` on `pass`; callers should re-bind their own
 /// bind groups before subsequent dispatches in the same compute pass.
@@ -388,16 +457,23 @@ pub fn record_guiding_passes<D: RecordDiagnostics>(
     }
 
     let mut trace = [None; MAX_CASCADES];
+    let mut bootstrap = [None; MAX_CASCADES];
     let mut gather = [None; MAX_CASCADES];
     for c in 0..cascade_count {
-        let (Some(tp), Some(gp)) = (
+        let (Some(tp), Some(bp), Some(gp)) = (
             pipeline_cache.get_compute_pipeline(pipelines.trace_pipelines[c]),
+            pipeline_cache.get_compute_pipeline(pipelines.bootstrap_pipelines[c]),
             pipeline_cache.get_compute_pipeline(pipelines.gather_pipelines[c]),
         ) else {
             return false;
         };
         trace[c] = Some(tp);
+        bootstrap[c] = Some(bp);
         gather[c] = Some(gp);
+    }
+
+    if resources.last_dispatched_frame_id.load(Ordering::Acquire) == resources.prepared_frame_id {
+        return true;
     }
 
     // 1. Compact & propagate active probes bottom-up (C0 -> C_{N-1}).
@@ -440,17 +516,24 @@ pub fn record_guiding_passes<D: RecordDiagnostics>(
     }
     d.end(pass);
 
-    // 3. Gather & filter top-down (C_{N-1} .. C0).
+    // 3. Bootstrap cold probes & gather/filter top-down (C_{N-1} .. C0).
     let d = diagnostics.time_span(pass, "solari_guiding/gather");
     pass.set_bind_group(0, &resources.gather_bind_group, &[]);
     for c in (0..cascade_count).rev() {
+        let indirect_offset = c as u64 * DISPATCH_INDIRECT_STRIDE;
+        pass.set_pipeline(bootstrap[c].unwrap());
+        pass.dispatch_workgroups_indirect(&resources.dispatch_indirect, indirect_offset);
         pass.set_pipeline(gather[c].unwrap());
-        pass.dispatch_workgroups_indirect(
-            &resources.dispatch_indirect,
-            c as u64 * DISPATCH_INDIRECT_STRIDE,
-        );
+        pass.dispatch_workgroups_indirect(&resources.dispatch_indirect, indirect_offset);
     }
     d.end(pass);
+
+    mark_frame_dispatched(
+        resources.prepared_frame_id,
+        &resources.needs_gpu_reset,
+        &resources.has_dispatched_once,
+        &resources.last_dispatched_frame_id,
+    );
 
     true
 }

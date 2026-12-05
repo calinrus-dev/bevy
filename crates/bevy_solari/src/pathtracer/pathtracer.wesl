@@ -7,7 +7,7 @@ import package::scene::bindings::{trace_ray, resolve_ray_hit_full, RAY_T_MIN, RA
 import package::scene::ray_cone::{ray_cone_from_camera, ray_cone_propagate, ray_cone_scatter};
 
 @if(RADIANCE_CASCADE_GUIDING)
-import package::guiding::traverse::{rcpg_sample_bounce_mis, rcpg_bounce_pdf_mis};
+import package::guiding::traverse::{rcpg_prepare_pathtracer_hit, rcpg_bounce_pdf_mis_ctx, rcpg_sample_bounce_mis_ctx};
 
 enable wgpu_ray_query;
 
@@ -43,6 +43,8 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
     var radiance = vec3(0.0);
     var throughput = vec3(1.0);
     var p_bounce = 0.0;
+    @if(RADIANCE_CASCADE_GUIDING)
+    var bounce = 0u;
     loop {
         let ray = trace_ray(ray_origin, ray_direction, ray_t_min, RAY_T_MAX, RAY_FLAG_NONE);
         if ray.kind != RAY_QUERY_INTERSECTION_NONE {
@@ -51,6 +53,17 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let ray_hit = resolve_ray_hit_full(ray, wo, ray_cone.width);
             let NdotV = max(dot(ray_hit.world_normal, wo), 0.0001);
             let F_ab = F_AB(ray_hit.material.perceptual_roughness, NdotV);
+
+            @if(RADIANCE_CASCADE_GUIDING)
+            let guide_ctx = rcpg_prepare_pathtracer_hit(
+                ray_hit.world_position,
+                wo,
+                ray_hit.world_normal,
+                ray_hit.geometric_world_normal,
+                ray_hit.material,
+                F_ab,
+                bounce,
+            );
 
             // Emissive contribution
             var mis_weight = 1.0;
@@ -68,10 +81,20 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 let direct_lighting = sample_random_light(ray_hit.world_position, ray_hit.world_normal, &rng);
 
                 mis_weight = 1.0;
+                @if(RADIANCE_CASCADE_GUIDING)
+                if direct_lighting.brdf_rays_can_hit && any(direct_lighting.radiance > vec3(0.0)) && dot(ray_hit.world_normal, direct_lighting.wi) > 0.0 {
+                    let pdf_of_bounce = rcpg_bounce_pdf_mis_ctx(
+                        guide_ctx,
+                        wo,
+                        ray_hit.world_normal,
+                        direct_lighting.wi,
+                        ray_hit.material,
+                        brdf_pdf(wo, direct_lighting.wi, ray_hit.world_normal, ray_hit.material, F_ab),
+                    );
+                    mis_weight = power_heuristic(1.0 / direct_lighting.inverse_solid_angle_pdf, pdf_of_bounce);
+                }
+                @else
                 if direct_lighting.brdf_rays_can_hit {
-                    @if(RADIANCE_CASCADE_GUIDING)
-                    let pdf_of_bounce = rcpg_bounce_pdf_mis(ray_hit.world_position, wo, ray_hit.world_normal, ray_hit.geometric_world_normal, direct_lighting.wi, ray_hit.material, F_ab, brdf_pdf(wo, direct_lighting.wi, ray_hit.world_normal, ray_hit.material, F_ab));
-                    @else
                     let pdf_of_bounce = brdf_pdf(wo, direct_lighting.wi, ray_hit.world_normal, ray_hit.material, F_ab);
                     mis_weight = power_heuristic(1.0 / direct_lighting.inverse_solid_angle_pdf, pdf_of_bounce);
                 }
@@ -82,7 +105,15 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
             // Sample new ray direction from the material BRDF for next bounce and apply BRDF
             @if(RADIANCE_CASCADE_GUIDING)
-            let next_bounce = rcpg_sample_bounce_mis(ray_hit.world_position, wo, ray_hit.world_normal, ray_hit.geometric_world_normal, ray_hit.material, F_ab, &rng);
+            let wg_id = global_id.xy >> vec2<u32>(3u, 3u);
+            @if(RADIANCE_CASCADE_GUIDING)
+            var warp_rng = (wg_id.x * 747796405u) ^ (wg_id.y * 2891336453u) ^ (u32(old_color.a) * 277803737u) ^ (bounce * 1597334677u) ^ 0x9E3779B9u;
+            @if(RADIANCE_CASCADE_GUIDING)
+            let _mix_warmup = rand_f(&warp_rng);
+            @if(RADIANCE_CASCADE_GUIDING)
+            let use_guide_coin = rand_f(&warp_rng);
+            @if(RADIANCE_CASCADE_GUIDING)
+            let next_bounce = rcpg_sample_bounce_mis_ctx(guide_ctx, wo, ray_hit.world_normal, ray_hit.material, F_ab, use_guide_coin, &rng);
             @else
             let next_bounce = evaluate_and_sample_brdf(wo, ray_hit.world_normal, ray_hit.material, F_ab, &rng);
             if next_bounce.pdf == 0.0 { break; }
@@ -97,6 +128,8 @@ fn pathtrace(@builtin(global_invocation_id) global_id: vec3<u32>) {
             let rr = saturate(luminance(throughput));
             if rand_f(&rng) >= rr { break; }
             throughput /= rr;
+            @if(RADIANCE_CASCADE_GUIDING)
+            bounce += 1u;
         } else {
             radiance += throughput * sample_environment_map_light(ray_direction);
             break;

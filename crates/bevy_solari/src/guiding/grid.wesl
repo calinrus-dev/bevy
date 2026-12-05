@@ -1,5 +1,5 @@
 // Radiance Cascade Path Guiding (RCPG) — grid addressing, uniform layout, and
-// 26-neighbor visible-side probe selection.
+// unrolled 7-neighbor octant visible-side probe selection.
 
 const PROBE_LIFETIME: u32 = 16u;
 const MAX_CASCADES: u32 = 5u;
@@ -88,11 +88,40 @@ fn texel_global_index(
     return cascade_texel_offset + ((p_lin * angular_res + texel.y) * angular_res + texel.x);
 }
 
+struct VisibleProbeSearch {
+    found_visible: bool,
+    best_probe: vec3<u32>,
+    best_dist2: f32,
+    fallback_probe: vec3<u32>,
+    fallback_side: f32,
+}
+
+fn consider_visible_candidate(
+    state: ptr<function, VisibleProbeSearch>,
+    cand: vec3<u32>,
+    side: f32,
+    dist2: f32,
+) {
+    if side > 0.0 {
+        if !(*state).found_visible || dist2 < (*state).best_dist2 {
+            (*state).found_visible = true;
+            (*state).best_dist2 = dist2;
+            (*state).best_probe = cand;
+        }
+    } else if !(*state).found_visible && side > (*state).fallback_side {
+        (*state).fallback_side = side;
+        (*state).fallback_probe = cand;
+    }
+}
+
 /// Selects the closest C0 probe strictly on the viewer-facing side of the triangle plane.
-/// Checks the containing cell first, then all 26 neighbors in the 3x3x3 neighborhood
-/// (face, edge, and corner neighbors) so oblique 3D corners such as (1,1,1) always find
-/// a valid visible-side probe inside the grid.
-fn visible_probe_26(
+///
+/// Since `base` contains `position` (`|delta_k| <= 0.5 * cell_size`), stepping opposite to
+/// `sign(oriented.k)` strictly worsens both `dist^2` and `dot(delta, oriented)` compared to `0`.
+/// Therefore the exact closest visible-side probe in the full 3x3x3 neighborhood is guaranteed
+/// to be either `base` (fast path) or one of the 7 non-zero offsets in `{0, sx} x {0, sy} x {0, sz}`,
+/// including oblique 3D corners such as `(1, 1, 1)`.
+fn visible_probe_fast(
     min_corner: vec3<f32>,
     extent: f32,
     cascade_size: u32,
@@ -114,60 +143,102 @@ fn visible_probe_26(
         }
     }
 
-    let base_center = min_corner + (vec3<f32>(base) + vec3<f32>(0.5)) * cell_size;
-    let base_side = dot(base_center - position, oriented);
+    let d0 = min_corner + (vec3<f32>(base) + vec3<f32>(0.5)) * cell_size - position;
+    let s0 = d0 * oriented;
+    let base_side = s0.x + s0.y + s0.z;
     if base_side > 0.0 {
         return base;
     }
 
     let size_i = i32(cascade_size);
     let base_i = vec3<i32>(base);
+    let step_dir = select(vec3<i32>(-1), vec3<i32>(1), oriented >= vec3<f32>(0.0));
+    let next_i = base_i + step_dir;
 
-    var found_visible = false;
-    var best_probe = base;
-    var best_dist2 = 1e30;
+    let ok_x = next_i.x >= 0 && next_i.x < size_i;
+    let ok_y = next_i.y >= 0 && next_i.y < size_i;
+    let ok_z = next_i.z >= 0 && next_i.z < size_i;
 
-    var best_fallback_probe = base;
-    var best_fallback_side = base_side;
+    let d1 = d0 + vec3<f32>(step_dir) * cell_size;
+    let d0_sq = d0 * d0;
+    let d1_sq = d1 * d1;
+    let s1 = d1 * oriented;
 
-    for (var dz: i32 = -1; dz <= 1; dz++) {
-        let nz = base_i.z + dz;
-        if nz < 0 || nz >= size_i {
-            continue;
-        }
-        for (var dy: i32 = -1; dy <= 1; dy++) {
-            let ny = base_i.y + dy;
-            if ny < 0 || ny >= size_i {
-                continue;
-            }
-            for (var dx: i32 = -1; dx <= 1; dx++) {
-                if dx == 0 && dy == 0 && dz == 0 {
-                    continue;
-                }
-                let nx = base_i.x + dx;
-                if nx < 0 || nx >= size_i {
-                    continue;
-                }
+    var search = VisibleProbeSearch(false, base, 1e30, base, base_side);
 
-                let cand = vec3<u32>(u32(nx), u32(ny), u32(nz));
-                let cand_center = min_corner + (vec3<f32>(cand) + vec3<f32>(0.5)) * cell_size;
-                let delta = cand_center - position;
-                let side = dot(delta, oriented);
-
-                if side > 0.0 {
-                    let dist2 = dot(delta, delta);
-                    if !found_visible || dist2 < best_dist2 {
-                        found_visible = true;
-                        best_dist2 = dist2;
-                        best_probe = cand;
-                    }
-                } else if !found_visible && side > best_fallback_side {
-                    best_fallback_side = side;
-                    best_fallback_probe = cand;
-                }
-            }
-        }
+    // 3 face neighbors in the positive-oriented octant.
+    if ok_x {
+        let nx = u32(next_i.x);
+        consider_visible_candidate(
+            &search,
+            vec3<u32>(nx, base.y, base.z),
+            s1.x + s0.y + s0.z,
+            d1_sq.x + d0_sq.y + d0_sq.z,
+        );
+    }
+    if ok_y {
+        let ny = u32(next_i.y);
+        consider_visible_candidate(
+            &search,
+            vec3<u32>(base.x, ny, base.z),
+            s0.x + s1.y + s0.z,
+            d0_sq.x + d1_sq.y + d0_sq.z,
+        );
+    }
+    if ok_z {
+        let nz = u32(next_i.z);
+        consider_visible_candidate(
+            &search,
+            vec3<u32>(base.x, base.y, nz),
+            s0.x + s0.y + s1.z,
+            d0_sq.x + d0_sq.y + d1_sq.z,
+        );
     }
 
-    return select(best_fallback_probe, best_probe, found_visible);
+    // 3 edge neighbors in the positive-oriented octant.
+    if ok_x && ok_y {
+        let nx = u32(next_i.x);
+        let ny = u32(next_i.y);
+        consider_visible_candidate(
+            &search,
+            vec3<u32>(nx, ny, base.z),
+            s1.x + s1.y + s0.z,
+            d1_sq.x + d1_sq.y + d0_sq.z,
+        );
+    }
+    if ok_x && ok_z {
+        let nx = u32(next_i.x);
+        let nz = u32(next_i.z);
+        consider_visible_candidate(
+            &search,
+            vec3<u32>(nx, base.y, nz),
+            s1.x + s0.y + s1.z,
+            d1_sq.x + d0_sq.y + d1_sq.z,
+        );
+    }
+    if ok_y && ok_z {
+        let ny = u32(next_i.y);
+        let nz = u32(next_i.z);
+        consider_visible_candidate(
+            &search,
+            vec3<u32>(base.x, ny, nz),
+            s0.x + s1.y + s1.z,
+            d0_sq.x + d1_sq.y + d1_sq.z,
+        );
+    }
+
+    // 1 corner neighbor in the positive-oriented octant.
+    if ok_x && ok_y && ok_z {
+        let nx = u32(next_i.x);
+        let ny = u32(next_i.y);
+        let nz = u32(next_i.z);
+        consider_visible_candidate(
+            &search,
+            vec3<u32>(nx, ny, nz),
+            s1.x + s1.y + s1.z,
+            d1_sq.x + d1_sq.y + d1_sq.z,
+        );
+    }
+
+    return select(search.fallback_probe, search.best_probe, search.found_visible);
 }

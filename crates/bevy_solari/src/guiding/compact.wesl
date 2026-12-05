@@ -19,16 +19,12 @@ import package::guiding::grid::{
 const MAX_PROBE_HISTORY: u32 = 0xFFFFu;
 const MAX_COMPUTE_WORKGROUPS_X: u32 = 65535u;
 
-/// Maximum probes that fit into a 1D indirect dispatch (`dispatch_x <= 65535`)
-/// given `@workgroup_size(4, 4, 4)` (4 tiles of 4x4 texels per workgroup) and
-/// the user-configured `max_probe_updates` budget.
+/// Returns the per-cascade active probe budget, bounded by the cascade's total probe count.
 fn effective_max_probe_updates(cascade: u32) -> u32 {
-    let ang = guiding.cascade_layout[cascade].w;
-    let tiles_per_side = max(ang / 4u, 1u);
-    let tiles_per_probe = tiles_per_side * tiles_per_side;
-    let hw_max = (MAX_COMPUTE_WORKGROUPS_X * 4u) / tiles_per_probe;
+    let size = guiding.cascade_layout[cascade].z;
+    let probe_count = size * size * size;
     let user_max = guiding.control.w;
-    return select(min(user_max, hw_max), hw_max, user_max == 0u);
+    return select(min(user_max, probe_count), probe_count, user_max == 0u);
 }
 
 /// Power-of-two bijection that fairly rotates which probes claim slots under a
@@ -212,10 +208,17 @@ fn write_dispatch_indirect() {
             let tiles_per_side = ang / 4u;
             let tiles_per_probe = tiles_per_side * tiles_per_side;
             let total_tiles = count * tiles_per_probe;
-            let dispatch_x = (total_tiles + 3u) / 4u;
+            let total_wgs = (total_tiles + 3u) / 4u;
+            var dispatch_x = total_wgs;
+            var dispatch_y = 1u;
+            if total_wgs > MAX_COMPUTE_WORKGROUPS_X {
+                dispatch_y =
+                    (total_wgs + MAX_COMPUTE_WORKGROUPS_X - 1u) / MAX_COMPUTE_WORKGROUPS_X;
+                dispatch_x = (total_wgs + dispatch_y - 1u) / dispatch_y;
+            }
 
             dispatch_indirect[base + 0u] = dispatch_x;
-            dispatch_indirect[base + 1u] = 1u;
+            dispatch_indirect[base + 1u] = dispatch_y;
             dispatch_indirect[base + 2u] = 1u;
             dispatch_indirect[base + 3u] = 0u;
         } else {

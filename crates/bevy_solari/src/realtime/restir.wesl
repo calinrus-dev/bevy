@@ -11,6 +11,9 @@ import package::scene::sampling::{balance_heuristic, calculate_resolved_light_co
 import package::scene::bindings::{light_sources, LIGHT_NOT_PRESENT_THIS_FRAME, previous_frame_light_id_translations, RAY_T_MIN, ResolvedMaterial};
 import package::realtime::world_cache_query::{query_world_cache, WORLD_CACHE_CELL_LIFETIME};
 
+@if(RADIANCE_CASCADE_GUIDING)
+import package::guiding::traverse::rcpg_bounce_pdf_product;
+
 enable wgpu_ray_query;
 
 const SPATIAL_REUSE_RADIUS_PIXELS = 30.0;
@@ -342,6 +345,9 @@ fn reservoir_contribution(reservoir: Reservoir, resolved: ResolvedLightSample, w
             let inverse_solid_angle_pdf = light_contribution.inverse_solid_angle_pdf * f32(light_count);
             let p_nee = nee_probability(material);
             let p_nee_strategy = f32(constants.primary_di_samples) * (1.0 / inverse_solid_angle_pdf) * p_nee;
+            @if(RADIANCE_CASCADE_GUIDING)
+            let p_brdf_at_nee = rcpg_bounce_pdf_product(world_position + world_normal * RAY_T_MIN, wo, world_normal, world_normal, light_contribution.wi, material, F_ab, brdf_pdf(wo, light_contribution.wi, world_normal, material, F_ab));
+            @else
             let p_brdf_at_nee = brdf_pdf(wo, light_contribution.wi, world_normal, material, F_ab);
             nee_mis_weight = power_heuristic(p_nee_strategy, p_brdf_at_nee);
         }
@@ -367,6 +373,9 @@ fn reservoir_contribution(reservoir: Reservoir, resolved: ResolvedLightSample, w
             } else {
                 let p_light = area_pdf * sample_distance * sample_distance / cos_theta_light;
                 let p_nee = nee_probability(material);
+                @if(RADIANCE_CASCADE_GUIDING)
+                let p_brdf = rcpg_bounce_pdf_product(world_position + world_normal * RAY_T_MIN, wo, world_normal, world_normal, wi, material, F_ab, brdf_pdf(wo, wi, world_normal, material, F_ab));
+                @else
                 let p_brdf = brdf_pdf(wo, wi, world_normal, material, F_ab);
                 brdf_radiance *= power_heuristic(p_brdf, p_light * p_nee * f32(constants.primary_di_samples));
             }

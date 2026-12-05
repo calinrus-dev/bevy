@@ -1,8 +1,8 @@
 use super::{prepare::PathtracerAccumulationTexture, Pathtracer};
 use crate::{
     guiding::{
-        guiding_sample_bind_group_layout, record_guiding_diagnostics, record_guiding_passes,
-        GuidingPipelines, GuidingResources,
+        guiding_pipelines_ready, guiding_sample_bind_group_layout, record_guiding_diagnostics,
+        record_guiding_passes, GuidingPipelines, GuidingResources,
     },
     scene::{AtmosphereBindings, RaytracingSceneBindings},
 };
@@ -129,7 +129,9 @@ pub fn pathtracer(
         return;
     };
 
-    let guiding = guiding_resources.zip(guiding_pipelines.as_deref());
+    let guiding = guiding_resources
+        .zip(guiding_pipelines.as_deref())
+        .filter(|(r, p)| guiding_pipelines_ready(p, &pipeline_cache, r.cascade_count));
     let pipeline_id = if guiding.is_some() {
         pathtracer_pipelines.guided_pipeline
     } else {
@@ -177,7 +179,7 @@ pub fn pathtracer(
         timestamp_writes: None,
     });
 
-    if let Some((guiding_resources, guiding_pipelines)) = guiding {
+    let guiding_recorded = if let Some((guiding_resources, guiding_pipelines)) = guiding {
         record_guiding_passes(
             &mut pass,
             &diagnostics,
@@ -185,8 +187,10 @@ pub fn pathtracer(
             &pipeline_cache,
             scene_bind_group,
             guiding_resources,
-        );
-    }
+        )
+    } else {
+        false
+    };
 
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, scene_bind_group, &[]);
@@ -202,7 +206,7 @@ pub fn pathtracer(
 
     drop(pass);
 
-    if let Some((guiding_resources, _)) = guiding {
+    if guiding_recorded && let Some((guiding_resources, _)) = guiding {
         record_guiding_diagnostics(ctx.command_encoder(), &diagnostics, guiding_resources);
     }
 }

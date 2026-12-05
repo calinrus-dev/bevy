@@ -14,6 +14,7 @@ use bevy_render::{
     renderer::{RenderDevice, RenderQueue},
 };
 use bytemuck::{Pod, Zeroable};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tracing::warn;
 
 /// Minimum supported `grid_log2` (`16^3` C0 probes, 3 cascades).
@@ -33,6 +34,10 @@ pub const PROBE_LIFETIME: u32 = 16;
 
 /// Finite ray distance upper bound used for the coarsest cascade interval.
 pub const RAY_T_MAX: f32 = 1.0e20;
+
+/// Maximum supported bounding cube side length in world units so parallax interval
+/// bounds (`l / sin(theta_min)`) remain strictly finite and well below [`RAY_T_MAX`].
+pub const MAX_GUIDING_EXTENT: f32 = 1.0e12;
 
 /// wgpu's default `max_storage_buffer_binding_size` limit (128 MiB = `2^27` bytes).
 pub const MAX_STORAGE_BUFFER_BINDING_SIZE: u64 = 1 << 27;
@@ -328,9 +333,54 @@ pub struct GuidingResources {
 
     pub frame_index: u32,
     pub has_prev_frame: bool,
-    pub pending_reset: bool,
+    pub needs_gpu_reset: AtomicBool,
+    pub has_dispatched_once: AtomicBool,
+    pub prepared_frame_id: u32,
+    pub last_dispatched_frame_id: AtomicU32,
     pub last_min_corner: Vec3,
     pub last_extent: f32,
+}
+
+/// Advances CPU-side frame/reset tracking for an existing [`GuidingResources`] without
+/// clearing `needs_gpu_reset` until the GPU actually dispatches the reset frame.
+///
+/// Returns `(frame_index, reset, has_prev_frame)` to encode into [`GuidingUniforms`].
+pub(crate) fn advance_prepared_frame_state(
+    frame_index: &mut u32,
+    has_prev_frame: &mut bool,
+    prepared_frame_id: &mut u32,
+    needs_gpu_reset: &AtomicBool,
+    has_dispatched_once: &AtomicBool,
+    trigger_reset: bool,
+) -> (u32, bool, bool) {
+    if trigger_reset {
+        needs_gpu_reset.store(true, Ordering::Release);
+        has_dispatched_once.store(false, Ordering::Release);
+        *frame_index = 0;
+    } else if has_dispatched_once.load(Ordering::Acquire) {
+        *frame_index = frame_index.wrapping_add(1);
+    }
+
+    let reset = needs_gpu_reset.load(Ordering::Acquire);
+    let has_prev = !reset && has_dispatched_once.load(Ordering::Acquire);
+    *has_prev_frame = has_prev;
+
+    let next = prepared_frame_id.wrapping_add(1);
+    *prepared_frame_id = if next == u32::MAX { 0 } else { next };
+
+    (*frame_index, reset, has_prev)
+}
+
+/// Records that the GPU compute passes for `prepared_frame_id` were dispatched.
+pub(crate) fn mark_frame_dispatched(
+    prepared_frame_id: u32,
+    needs_gpu_reset: &AtomicBool,
+    has_dispatched_once: &AtomicBool,
+    last_dispatched_frame_id: &AtomicU32,
+) {
+    needs_gpu_reset.store(false, Ordering::Release);
+    has_dispatched_once.store(true, Ordering::Release);
+    last_dispatched_frame_id.store(prepared_frame_id, Ordering::Release);
 }
 
 /// Allocates per-camera [`GuidingResources`] and uploads [`GuidingUniforms`] each frame.
@@ -373,27 +423,24 @@ pub fn prepare_guiding_resources(
         {
             let volume_changed = resources.last_min_corner != settings.min_corner
                 || resources.last_extent != settings.extent;
-            let reset = requested_reset || volume_changed;
-
-            if reset {
-                resources.frame_index = 0;
-                resources.has_prev_frame = false;
-                resources.pending_reset = true;
+            let trigger_reset = requested_reset || volume_changed;
+            if trigger_reset {
                 resources.last_min_corner = settings.min_corner;
                 resources.last_extent = settings.extent;
-            } else {
-                resources.frame_index = resources.frame_index.wrapping_add(1);
-                resources.has_prev_frame = true;
-                resources.pending_reset = false;
             }
 
-            let uniforms = GuidingUniforms::new(
-                settings,
-                resources.frame_index,
-                reset,
-                resources.has_prev_frame,
+            let res = &mut *resources;
+            let (frame_index, reset, has_prev) = advance_prepared_frame_state(
+                &mut res.frame_index,
+                &mut res.has_prev_frame,
+                &mut res.prepared_frame_id,
+                &res.needs_gpu_reset,
+                &res.has_dispatched_once,
+                trigger_reset,
             );
-            render_queue.write_buffer(&resources.uniforms, 0, bytemuck::bytes_of(&uniforms));
+
+            let uniforms = GuidingUniforms::new(settings, frame_index, reset, has_prev);
+            render_queue.write_buffer(&res.uniforms, 0, bytemuck::bytes_of(&uniforms));
             continue;
         }
 
@@ -425,7 +472,7 @@ pub fn prepare_guiding_resources(
         let final_lum = render_device.create_buffer(&BufferDescriptor {
             label: Some("solari_guiding_final_lum"),
             size: texel_bytes,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
@@ -502,7 +549,7 @@ pub fn prepare_guiding_resources(
                 vis_packed.as_entire_binding(),
                 active_probes.as_entire_binding(),
                 active_counts.as_entire_binding(),
-                final_lum.as_entire_binding(),
+                ema_lum.as_entire_binding(),
                 probe_history.as_entire_binding(),
             )),
         );
@@ -557,7 +604,10 @@ pub fn prepare_guiding_resources(
             total_texels: texel_count,
             frame_index: 0,
             has_prev_frame: false,
-            pending_reset: true,
+            needs_gpu_reset: AtomicBool::new(true),
+            has_dispatched_once: AtomicBool::new(false),
+            prepared_frame_id: 0,
+            last_dispatched_frame_id: AtomicU32::new(u32::MAX),
             last_min_corner: settings.min_corner,
             last_extent: settings.extent,
         });
@@ -720,6 +770,35 @@ mod tests {
         };
         assert!(!huge_corner.is_valid());
 
+        let huge_extent = RadianceCascadeGuiding {
+            extent: 1.0e37,
+            ..default
+        };
+        assert!(!huge_extent.is_valid());
+
+        let max_valid_extent = RadianceCascadeGuiding {
+            extent: MAX_GUIDING_EXTENT,
+            ..default
+        };
+        assert!(max_valid_extent.is_valid());
+        for grid_log2 in MIN_GRID_LOG2..=MAX_GRID_LOG2 {
+            let count = cascade_count(grid_log2) as usize;
+            let iv = compute_cascade_intervals(MAX_GUIDING_EXTENT, grid_log2);
+            for (c, &[t_start, t_end, cell_size, ang]) in iv.iter().enumerate().take(count) {
+                assert!(
+                    t_start.is_finite()
+                        && t_end.is_finite()
+                        && cell_size.is_finite()
+                        && ang.is_finite(),
+                    "grid_log2={grid_log2}, cascade={c}: non-finite interval"
+                );
+                assert!(
+                    t_end > t_start,
+                    "grid_log2={grid_log2}, cascade={c}: {t_end} <= {t_start}"
+                );
+            }
+        }
+
         let low_log2 = RadianceCascadeGuiding {
             grid_log2: 2,
             ..default
@@ -731,5 +810,86 @@ mod tests {
             ..default
         };
         assert_eq!(high_log2.clamped_grid_log2(), MAX_GRID_LOG2);
+    }
+
+    #[test]
+    fn lifecycle_reset_warmup_and_dual_consumer_dedup() {
+        let mut frame_index = 0u32;
+        let mut has_prev_frame = false;
+        let mut prepared_frame_id = 0u32;
+        let needs_gpu_reset = AtomicBool::new(true);
+        let has_dispatched_once = AtomicBool::new(false);
+        let last_dispatched_frame_id = AtomicU32::new(u32::MAX);
+
+        // Warmup frame while pipelines are still compiling: reset must remain pending
+        // and frame_index must not advance before the GPU has ever dispatched.
+        let (idx, reset, has_prev) = advance_prepared_frame_state(
+            &mut frame_index,
+            &mut has_prev_frame,
+            &mut prepared_frame_id,
+            &needs_gpu_reset,
+            &has_dispatched_once,
+            false,
+        );
+        assert_eq!((idx, reset, has_prev), (0, true, false));
+        assert_eq!(prepared_frame_id, 1);
+        assert_ne!(
+            last_dispatched_frame_id.load(Ordering::Acquire),
+            prepared_frame_id
+        );
+
+        // First GPU dispatch completes the reset frame.
+        mark_frame_dispatched(
+            prepared_frame_id,
+            &needs_gpu_reset,
+            &has_dispatched_once,
+            &last_dispatched_frame_id,
+        );
+        // Second consumer on the same camera/frame sees matching prepared_frame_id.
+        assert_eq!(
+            last_dispatched_frame_id.load(Ordering::Acquire),
+            prepared_frame_id
+        );
+
+        // Next normal frame advances frame_index and enables has_prev_frame.
+        let (idx, reset, has_prev) = advance_prepared_frame_state(
+            &mut frame_index,
+            &mut has_prev_frame,
+            &mut prepared_frame_id,
+            &needs_gpu_reset,
+            &has_dispatched_once,
+            false,
+        );
+        assert_eq!((idx, reset, has_prev), (1, false, true));
+        assert_eq!(prepared_frame_id, 2);
+        assert_ne!(
+            last_dispatched_frame_id.load(Ordering::Acquire),
+            prepared_frame_id
+        );
+
+        // Mid-run reset re-arms needs_gpu_reset, clears has_dispatched_once, zeroes frame_index.
+        let (idx, reset, has_prev) = advance_prepared_frame_state(
+            &mut frame_index,
+            &mut has_prev_frame,
+            &mut prepared_frame_id,
+            &needs_gpu_reset,
+            &has_dispatched_once,
+            true,
+        );
+        assert_eq!((idx, reset, has_prev), (0, true, false));
+        assert!(needs_gpu_reset.load(Ordering::Acquire));
+        assert!(!has_dispatched_once.load(Ordering::Acquire));
+
+        // Sentinel wraparound: prepared_frame_id skips u32::MAX.
+        prepared_frame_id = u32::MAX - 1;
+        advance_prepared_frame_state(
+            &mut frame_index,
+            &mut has_prev_frame,
+            &mut prepared_frame_id,
+            &needs_gpu_reset,
+            &has_dispatched_once,
+            false,
+        );
+        assert_eq!(prepared_frame_id, 0);
     }
 }

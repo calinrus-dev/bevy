@@ -1,5 +1,5 @@
 // Radiance Cascade Path Guiding (RCPG) — sparse active probe ray tracing pass.
-// Uses R5 5D quasirandom jitter, backface culling, NEE-aware emissive control,
+// Uses R5 5D quasirandom jitter, double-sided-aware hit shading, NEE-aware emissive control,
 // top-cascade environment map sampling, and optional recursive C0 multi-bounce shading.
 
 import bevy_core_pipeline::tonemapping::tonemapping_luminance as luminance;
@@ -30,16 +30,13 @@ import package::guiding::grid::{
     probe_coord_from_linear,
     probe_global_index,
     probe_linear_index,
-    visible_probe_26,
+    visible_probe_fast,
 };
 import package::guiding::octahedral::{
     create_ltc_tangent_space,
     uv_to_direction_rcpg,
 };
-import package::guiding::ltc::{
-    integrate_quad_ltc,
-    ltc_ggx_transform,
-};
+import package::guiding::ltc::integrate_quad_diffuse;
 
 enable wgpu_ray_query;
 
@@ -48,7 +45,7 @@ enable wgpu_ray_query;
 @group(1) @binding(2) var<storage, read_write> vis_packed: array<u32>;
 @group(1) @binding(3) var<storage, read> active_probes: array<u32>;
 @group(1) @binding(4) var<storage, read> active_counts: array<u32>;
-@group(1) @binding(5) var<storage, read> prev_final_lum: array<f32>;
+@group(1) @binding(5) var<storage, read> prev_ema_lum: array<f32>;
 @group(1) @binding(6) var<storage, read> probe_history: array<u32>;
 
 // R5 quasirandom step constants (a_k = 1 / phi_5^k, where phi_5^6 = phi_5 + 1)
@@ -71,9 +68,9 @@ fn pcg_seed(idx: u32, frame_index: u32, cascade: u32) -> u32 {
     return (state >> 22u) ^ state;
 }
 
-/// Evaluates `ResolvedLightSample` identically to `scene::sampling::calculate_resolved_light_contribution`
-/// without referencing per-view `scene::atmosphere` bindings (`@group(1) @binding(10..12)`), keeping
-/// `guiding_trace_layout` strictly self-contained at `@group(1) @binding(0..6)`.
+/// Evaluates `ResolvedLightSample` identically to `scene::sampling::calculate_resolved_light_contribution`,
+/// intentionally omitting per-view atmosphere transmittance so `trace_bind_group` remains view-independent
+/// for scalar luminance guidance (`@group(1) @binding(0..6)` only).
 fn calculate_probe_light_contribution(
     resolved_light_sample: ResolvedLightSample,
     ray_origin: vec3<f32>,
@@ -104,13 +101,12 @@ fn calculate_probe_light_contribution(
     );
 }
 
-/// Evaluates previous frame's C0 cascade irradiance at a probe hit point using LTC quad integrals.
+/// Evaluates previous frame's raw C0 EMA irradiance at a probe hit point using diffuse quad integrals.
 fn evaluate_recursive_c0_irradiance(
     position: vec3<f32>,
     world_normal: vec3<f32>,
     geometric_normal: vec3<f32>,
     wo: vec3<f32>,
-    roughness: f32,
 ) -> f32 {
     if !grid_contains_rcpg(guiding.min_corner, guiding.extent, position) {
         return 0.0;
@@ -120,8 +116,9 @@ fn evaluate_recursive_c0_irradiance(
     let c0_texel_offset = c0_layout.x;
     let c0_probe_offset = c0_layout.y;
     let c0_size = c0_layout.z;
+    let c0_ang = c0_layout.w;
 
-    let c0_probe = visible_probe_26(
+    let c0_probe = visible_probe_fast(
         guiding.min_corner,
         guiding.extent,
         c0_size,
@@ -131,51 +128,49 @@ fn evaluate_recursive_c0_irradiance(
     );
     let c0_global_probe = probe_global_index(c0_probe_offset, c0_probe, c0_size);
 
-    // Require history > 1 so prev_final_lum is guaranteed freshly gathered from a prior frame
+    // Require history > 1 so prev_ema_lum is guaranteed freshly gathered from a prior frame
     // (never stale after probe rebirth or reset).
     if probe_history[c0_global_probe] <= 1u {
         return 0.0;
     }
 
     let c0_probe_lin = probe_linear_index(c0_probe, c0_size);
-    let c0_base = c0_texel_offset + c0_probe_lin * 16u;
-
-    let NdotV = max(dot(world_normal, wo), 0.0001);
+    let c0_base = c0_texel_offset + c0_probe_lin * c0_ang * c0_ang;
+    let inv_c0_ang = 1.0 / f32(c0_ang);
     let tbn = create_ltc_tangent_space(world_normal, wo);
-    let ltc_xform = ltc_ggx_transform(NdotV, max(roughness, 0.01));
-
-    // Undo gather's anti-zero floor (1e-4) and (1 + floor_gamma) energy scale so recursive
-    // multi-bounce stays strictly energy-conserving and never self-glows in dark rooms.
-    let inv_floor_scale = 1.0 / (1.0 + max(guiding.params.z, 0.0));
 
     var irradiance = 0.0;
-    for (var qy = 0u; qy < 4u; qy += 2u) {
-        for (var qx = 0u; qx < 4u; qx += 2u) {
-            let r0 = c0_base + qy * 4u + qx;
-            let r1 = r0 + 4u;
+    for (var qy = 0u; qy < c0_ang; qy += 2u) {
+        for (var qx = 0u; qx < c0_ang; qx += 2u) {
+            let r0 = c0_base + qy * c0_ang + qx;
+            let r1 = r0 + c0_ang;
             let vals = max(
                 vec4<f32>(
-                    prev_final_lum[r0],
-                    prev_final_lum[r0 + 1u],
-                    prev_final_lum[r1],
-                    prev_final_lum[r1 + 1u],
-                ) - vec4<f32>(1e-4),
+                    prev_ema_lum[r0],
+                    prev_ema_lum[r0 + 1u],
+                    prev_ema_lum[r1],
+                    prev_ema_lum[r1 + 1u],
+                ),
                 vec4<f32>(0.0),
-            ) * inv_floor_scale;
-            let q = integrate_quad_ltc(
-                tbn,
-                ltc_xform,
-                0.25,
-                vec2<f32>(f32(qx), f32(qy)) * 0.25,
             );
-            irradiance += dot(q.diffuse, vals);
+            let diff = integrate_quad_diffuse(
+                tbn,
+                inv_c0_ang,
+                vec2<f32>(f32(qx), f32(qy)) * inv_c0_ang,
+            );
+            irradiance += dot(diff, vals);
         }
     }
 
     return max(irradiance, 0.0);
 }
 
-fn trace_cascade(cascade: u32, global_id: vec3<u32>, local_id: vec3<u32>) {
+fn trace_cascade(
+    cascade: u32,
+    workgroup_id: vec3<u32>,
+    num_workgroups: vec3<u32>,
+    local_id: vec3<u32>,
+) {
     let cascade_count = guiding.control.x;
     if cascade >= cascade_count {
         return;
@@ -189,7 +184,7 @@ fn trace_cascade(cascade: u32, global_id: vec3<u32>, local_id: vec3<u32>) {
 
     let tiles_per_side = ang_res >> 2u;
     let tiles_per_probe = tiles_per_side * tiles_per_side;
-    let tile_global = global_id.x;
+    let tile_global = (workgroup_id.y * num_workgroups.x + workgroup_id.x) * 4u + local_id.x;
     let probe_slot = tile_global / tiles_per_probe;
     let tile_index = tile_global - probe_slot * tiles_per_probe;
     if probe_slot >= active_counts[cascade] {
@@ -237,12 +232,14 @@ fn trace_cascade(cascade: u32, global_id: vec3<u32>, local_id: vec3<u32>) {
         let map_uv = (vec2<f32>(texel) + dir_jitter) * inv_ang;
         let ray_dir = uv_to_direction_rcpg(map_uv);
 
+        // Trace without backface culling so double-sided backfaces shade properly while
+        // single-sided interior backfaces stay opaque black (vis=1, lum=0, preventing light leaks).
         let ray = trace_ray(
             probe_origin,
             ray_dir,
             t_start,
             t_end,
-            RAY_FLAG_CULL_BACK_FACING,
+            RAY_FLAG_NONE,
         );
 
         if ray.kind != RAY_QUERY_INTERSECTION_NONE {
@@ -289,7 +286,7 @@ fn trace_cascade(cascade: u32, global_id: vec3<u32>, local_id: vec3<u32>) {
                     }
                 }
 
-                // Recursive C0 multi-bounce shading (integrate_quad_ltc already includes 1/PI).
+                // Recursive C0 multi-bounce shading (integrate_quad_diffuse already includes 1/PI).
                 if do_recursive {
                     let diffuse_albedo = hit.material.base_color * (1.0 - hit.material.metallic);
                     if any(diffuse_albedo > vec3<f32>(0.0)) {
@@ -298,7 +295,6 @@ fn trace_cascade(cascade: u32, global_id: vec3<u32>, local_id: vec3<u32>) {
                             hit.world_normal,
                             hit.geometric_world_normal,
                             wo,
-                            hit.material.roughness,
                         );
                         hit_radiance += diffuse_albedo * rec_irrad;
                     }
@@ -324,40 +320,45 @@ fn trace_cascade(cascade: u32, global_id: vec3<u32>, local_id: vec3<u32>) {
 
 @compute @workgroup_size(4, 4, 4)
 fn trace_c0(
-    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
-    trace_cascade(0u, global_id, local_id);
+    trace_cascade(0u, workgroup_id, num_workgroups, local_id);
 }
 
 @compute @workgroup_size(4, 4, 4)
 fn trace_c1(
-    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
-    trace_cascade(1u, global_id, local_id);
+    trace_cascade(1u, workgroup_id, num_workgroups, local_id);
 }
 
 @compute @workgroup_size(4, 4, 4)
 fn trace_c2(
-    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
-    trace_cascade(2u, global_id, local_id);
+    trace_cascade(2u, workgroup_id, num_workgroups, local_id);
 }
 
 @compute @workgroup_size(4, 4, 4)
 fn trace_c3(
-    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
-    trace_cascade(3u, global_id, local_id);
+    trace_cascade(3u, workgroup_id, num_workgroups, local_id);
 }
 
 @compute @workgroup_size(4, 4, 4)
 fn trace_c4(
-    @builtin(global_invocation_id) global_id: vec3<u32>,
+    @builtin(workgroup_id) workgroup_id: vec3<u32>,
+    @builtin(num_workgroups) num_workgroups: vec3<u32>,
     @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
-    trace_cascade(4u, global_id, local_id);
+    trace_cascade(4u, workgroup_id, num_workgroups, local_id);
 }
